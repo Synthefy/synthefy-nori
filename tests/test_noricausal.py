@@ -70,7 +70,7 @@ def test_get_decoded_graph_thresholds_and_breaks_two_cycles():
     assert tie.tolist() == [[0, 1], [0, 0]]  # exact tie keeps i -> j for i < j
 
 
-@pytest.mark.parametrize("mode", ["auto", "subgraph", "target", "null"])
+@pytest.mark.parametrize("mode", ["auto", "subgraph", "target", "null", "ensemble"])
 def test_estimator_modes(tiny_checkpoint, mode):
     X, y = _table()
     causal = NoriCausal(
@@ -85,6 +85,8 @@ def test_estimator_modes(tiny_checkpoint, mode):
     assert set(causal.parents("y")) <= set(causal.node_names_) and set(causal.children(0)) <= set(causal.node_names_)
     if mode == "subgraph":
         assert causal.pair_coverage_.shape == (n_nodes, n_nodes)
+    if mode == "ensemble":  # n_targets=10 is capped at the 4 nodes: every node takes the target slot once
+        assert sorted(causal.targets_) == [0, 1, 2, 3] and (causal.pair_coverage_ == 4).all()
 
 
 def test_estimator_without_y_and_input_checks(tiny_checkpoint):
@@ -114,6 +116,21 @@ def test_named_model_without_local_checkpoint_downloads_from_the_hub(monkeypatch
     monkeypatch.setenv("SYNTHEFY_NORICAUSAL_31M_CHECKPOINT", str(tiny_checkpoint))
     get_checkpoint_path_and_threshold("noricausal-31m")
     assert len(calls) == 1  # a local checkpoint skips the download
+    monkeypatch.delenv("SYNTHEFY_NORICAUSAL_31M_V1_1_CHECKPOINT", raising=False)
+    path, threshold = get_checkpoint_path_and_threshold("noricausal-31m-v1-1")
+    assert calls[-1] == {"repo_id": "Synthefy/Nori-Causal", "filename": "noricausal_31m_v1_1.pt"}
+    assert 0.5 < threshold < 1.0
+
+
+def test_defaults_are_unchanged_by_the_opt_in_model_and_mode():
+    from synthefy_nori.causal.registry import NORI_CAUSAL_MODELS
+    from synthefy_nori.interpretability.glassbox import NoriInterpreter
+
+    params = NoriCausal().get_params()
+    assert params["model"] == "noricausal-31m" and params["mode"] == "auto"
+    assert NORI_CAUSAL_MODELS["noricausal-31m"]["filename"] == "noricausal_31m.pt"
+    interp = NoriInterpreter(causal=True).get_params()
+    assert interp["causal_model"] == "noricausal-31m" and interp["causal_mode"] == "auto"
 
 
 def test_interpreter_causal_attributes(tiny_checkpoint):
@@ -260,3 +277,35 @@ def test_plot_target_causal_edges_draws_one_arrow_per_feature_and_dashes_weak_on
     assert {"0.90", "0.70", "0.30", "y"} <= labels
     legend = [t.get_text() for t in fig.axes[0].get_legend().get_texts()]
     assert len(legend) == 3
+
+
+class _ColumnIdNet:
+    """Stub network whose logits depend on column identity (the value in row 0) and on the target slot."""
+
+    def __call__(self, X, y, null_target=False):
+        ids = torch.cat([X[0], y[:1]])  # column ids in the order the network sees them; the last is the target
+        logits = 0.1 * ids[:, None] - 0.05 * ids[None, :]
+        logits[:, -1] += 2.0  # every edge into the target slot is boosted
+        return logits
+
+
+def test_ensemble_maps_each_pass_back_and_averages_probabilities(monkeypatch, tiny_checkpoint):
+    import synthefy_nori.causal.estimator as est
+
+    monkeypatch.setattr(est, "_get_cached_network", lambda path, device: (_ColumnIdNet(), {}))
+    d = 7
+    X = np.random.default_rng(0).normal(size=(30, d)).astype(np.float32)
+    X[0] = np.arange(d)  # row 0 carries each column's id
+    causal = NoriCausal(checkpoint=tiny_checkpoint, model="custom", mode="ensemble", n_targets=5, device="cpu").fit(X)
+    assert causal.mode_ == "ensemble" and len(set(causal.targets_)) == 5 and causal.pair_coverage_.min() == 5
+    ids = np.arange(d, dtype=np.float64)
+    base = 0.1 * ids[:, None] - 0.05 * ids[None, :]
+    passes = [base + 2.0 * (np.arange(d) == t)[None, :] for t in causal.targets_]
+    expected = np.mean([1 / (1 + np.exp(-p)) for p in passes], axis=0)  # probabilities, not logits, are averaged
+    np.fill_diagonal(expected, 0.0)
+    assert np.allclose(causal.adjacency_, expected, atol=1e-6)
+    assert not np.allclose(causal.adjacency_, 1 / (1 + np.exp(-np.mean(passes, axis=0))) * (1 - np.eye(d)), atol=1e-4)
+    again = NoriCausal(checkpoint=tiny_checkpoint, model="custom", mode="ensemble", n_targets=5, device="cpu").fit(X)
+    assert again.targets_ == causal.targets_  # random_state fixes the targets
+    with pytest.raises(ValueError, match="n_targets"):
+        NoriCausal(checkpoint=tiny_checkpoint, model="custom", mode="ensemble", n_targets=0, device="cpu").fit(X)

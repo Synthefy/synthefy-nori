@@ -25,6 +25,10 @@ In voting, a pair never sampled together gets ``UNCOVERED_LOGIT`` (probability ~
 edge and ranks below every scored pair. ``pair_coverage_`` counts the subsets behind every pair.
 * ``"target"``: one target-aware pass with ``y`` as the target (requires ``y``).
 * ``"null"``: one pass with no privileged column.
+* ``"ensemble"``: ``n_targets`` target-aware passes over the full table, each with a different randomly
+  chosen column (distinct, ``y`` included in the draw but given no special role) moved into the target
+  slot; the edge probabilities are averaged over the passes. It costs ``n_targets`` forward passes and,
+  unlike subgraph voting, every pass sees every column. ``targets_`` lists the columns used.
 
 Rows above the model's ``max_rows`` (2048) are evenly subsampled inside the network.
 """
@@ -73,7 +77,7 @@ class NoriCausal(BaseEstimator):
         Registry name (see :data:`synthefy_nori.causal.registry.NORI_CAUSAL_MODELS`).
     checkpoint : str or path, optional
         Checkpoint file; overrides the registry entry's environment variable.
-    mode : {"auto", "subgraph", "target", "null"}, default="auto"
+    mode : {"auto", "subgraph", "target", "null", "ensemble"}, default="auto"
     target_max_features : int, default=25
         ``"auto"`` with ``y``: up to this many features use one target-aware pass, more use
         target-anchored subgraph voting.
@@ -82,6 +86,8 @@ class NoriCausal(BaseEstimator):
     min_target_coverage : int, default=3
         Target-aware voting: target-anchored subsets are added until every feature has shared at least
         this many subsets with ``y``.
+    n_targets : int, default=10
+        ``"ensemble"``: number of distinct target columns (capped at the number of nodes).
     threshold : None, float or "calibrated", default=None
         Edge-probability cutoff for ``graph_``. ``None`` skips decoding: only ``logits_`` /
         ``adjacency_`` are set (``graph_`` is ``None``). "calibrated" uses the registry value, which was
@@ -95,12 +101,15 @@ class NoriCausal(BaseEstimator):
     target_index_ : int or None
         Index of ``y`` among the nodes (the last one) when ``y`` was given.
     mode_ : str
-        The procedure actually run: "target", "target_subgraph", "subgraph" or "null".
+        The procedure actually run: "target", "target_subgraph", "subgraph", "null" or "ensemble".
+    targets_ : list[int] or None
+        ``"ensemble"``: the node indices that took the target slot, in pass order; otherwise ``None``.
     logits_, adjacency_ : np.ndarray, shape (T, T)
-        Edge logits / probabilities, ``[i, j]`` for ``i -> j``; zero diagonal.
+        Edge logits / probabilities, ``[i, j]`` for ``i -> j``; zero diagonal. In ``"ensemble"`` mode
+        ``adjacency_`` is the mean probability over the passes and ``logits_`` the mean logit.
     pair_coverage_ : np.ndarray, shape (T, T)
-        Number of forward passes behind each pair (1 everywhere for the one-pass modes; 0 = never
-        compared, scored ``UNCOVERED_LOGIT``).
+        Number of forward passes behind each pair (1 everywhere for the one-pass modes, ``len(targets_)``
+        for ``"ensemble"``; 0 = never compared, scored ``UNCOVERED_LOGIT``).
     graph_ : np.ndarray, shape (T, T)
         0/1 graph at ``threshold_``, at most one direction per pair; ``None`` when ``threshold=None``.
     threshold_ : float or None
@@ -118,6 +127,7 @@ class NoriCausal(BaseEstimator):
         n_subsets=64,
         window=30,
         min_target_coverage=3,
+        n_targets=10,
         threshold=None,
         device="auto",
         random_state=0,
@@ -129,6 +139,7 @@ class NoriCausal(BaseEstimator):
         self.n_subsets = n_subsets
         self.window = window
         self.min_target_coverage = min_target_coverage
+        self.n_targets = n_targets
         self.threshold = threshold
         self.device = device
         self.random_state = random_state
@@ -137,8 +148,10 @@ class NoriCausal(BaseEstimator):
     def fit(self, X, y=None, feature_names=None, target_name="target"):
         import torch
 
-        if self.mode not in ("auto", "subgraph", "target", "null"):
-            raise ValueError(f"mode must be 'auto', 'subgraph', 'target' or 'null', got {self.mode!r}")
+        if self.mode not in ("auto", "subgraph", "target", "null", "ensemble"):
+            raise ValueError(f"mode must be 'auto', 'subgraph', 'target', 'null' or 'ensemble', got {self.mode!r}")
+        if self.mode == "ensemble" and int(self.n_targets) < 1:
+            raise ValueError(f"n_targets must be at least 1, got {self.n_targets!r}")
         if self.mode == "target" and y is None:
             raise ValueError("mode='target' needs y")
         if feature_names is None and hasattr(X, "columns"):
@@ -183,10 +196,22 @@ class NoriCausal(BaseEstimator):
                 mode = "subgraph"
             else:
                 mode = "target" if X.shape[1] <= int(self.target_max_features) else "target_subgraph"
-        self.mode_ = mode
+        self.mode_, self.targets_ = mode, None
         if mode in ("null", "target"):
             logits = _get_pass_logits(table, mode == "null")
             self.pair_coverage_ = np.ones((n_nodes, n_nodes), np.int64)
+        elif mode == "ensemble":
+            targets = [int(t) for t in rng.choice(n_nodes, size=min(int(self.n_targets), n_nodes), replace=False)]
+            pass_logits = []
+            for target in targets:  # the target moves to the last (target) slot; the others keep their order
+                order = [column for column in range(n_nodes) if column != target] + [target]
+                canonical = np.zeros((n_nodes, n_nodes))
+                canonical[np.ix_(order, order)] = _get_pass_logits(table[:, order], False)
+                pass_logits.append(canonical)
+            pass_logits = np.asarray(pass_logits, np.float64)
+            mean_probabilities = (1.0 / (1.0 + np.exp(-np.clip(pass_logits, -80, 80)))).mean(axis=0)
+            self.targets_ = targets
+            self.pair_coverage_ = np.full((n_nodes, n_nodes), len(targets), np.int64)
         else:
             window = min(max(int(self.window), 2), n_nodes)
             logit_sum, pair_count = np.zeros((n_nodes, n_nodes)), np.zeros((n_nodes, n_nodes), np.int64)
@@ -208,9 +233,12 @@ class NoriCausal(BaseEstimator):
                     _add_subset_logits(np.append(features[least_covered], target_index))
             logits = np.where(pair_count > 0, logit_sum / np.maximum(pair_count, 1), UNCOVERED_LOGIT)
             self.pair_coverage_ = pair_count
-        logits = np.asarray(logits, np.float64)
+        if mode == "ensemble":  # average probabilities (not logits) over the passes
+            logits, probabilities = pass_logits.mean(axis=0), mean_probabilities
+        else:
+            logits = np.asarray(logits, np.float64)
+            probabilities = 1.0 / (1.0 + np.exp(-np.clip(logits, -80, 80)))
         np.fill_diagonal(logits, 0.0)
-        probabilities = 1.0 / (1.0 + np.exp(-np.clip(logits, -80, 80)))
         np.fill_diagonal(probabilities, 0.0)
 
         self.node_names_, self.target_index_ = names, target_index

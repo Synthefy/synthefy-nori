@@ -21,6 +21,15 @@ NORI_CAUSAL_MODELS = {
         "threshold": 0.8656008543608323,
         "description": "31M NoriCausal, 600k steps (d=352, 6 row-and-column + 15 column-only blocks)",
     },
+    "noricausal-31m-v1-1": {
+        "env": "SYNTHEFY_NORICAUSAL_31M_V1_1_CHECKPOINT",
+        "repo_id": "Synthefy/Nori-Causal",
+        "filename": "noricausal_31m_v1_1.pt",
+        # global threshold of the checkpoint's synthetic calibrator (null-target fit), as edge probability
+        "threshold": 0.8642133628872198,
+        "description": "31M NoriCausal v1.1: the same network trained to 1.2M steps. Opt-in, for whole-graph "
+        "structure discovery with mode='ensemble'; the default noricausal-31m stays the interpreter's model",
+    },
 }
 
 
