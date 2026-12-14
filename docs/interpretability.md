@@ -100,4 +100,17 @@ causal = NoriCausal().fit(X, y)   # y is optional
 causal.adjacency_                 # [i, j] = P(node i -> node j)
 ```
 
+For whole-graph structure discovery without a target there is an opt-in model and mode. Nori-Causal v1.1
+(`model="noricausal-31m-v1-1"`) is the same network trained further; with `mode="ensemble"` it runs ten
+target-aware passes over the full table, each with a different random column in the target slot, and averages the
+edge probabilities:
+
+```python
+causal = NoriCausal(model="noricausal-31m-v1-1", mode="ensemble", n_targets=10, threshold="calibrated").fit(X)
+causal.graph_                     # 0/1 directed graph at the model's calibrated threshold
+```
+
+The defaults are unchanged: `NoriCausal()` and `NoriInterpreter(causal=True)` use the original `noricausal-31m`
+model, which reads feature-target relations on small real tables better than v1.1 does.
+
 Full runnable example: [`examples/interpretability_regression.py`](../examples/interpretability_regression.py).
