@@ -1,0 +1,77 @@
+# Settings for build_feature_table.py. Copy this folder next to your data, edit, then run:
+#   python build_feature_table.py --config feature_config.yaml
+# The example describes a bank transaction log where each event names an account,
+# the sub-account and authorized user behind it, and the client relationship above it.
+
+events:
+  path: transactions.parquet                  # csv or parquet; paths are relative to this file
+  # timestamp_format: mixed                   # passed to pandas.to_datetime when the column is text
+  # signed_measure:                           # when amounts are sizes and another column gives the direction
+  #   size_column: amount
+  #   direction_column: debit_credit
+  #   inflow_values: [CREDIT]
+  #   output_column: signed_amount
+  # fill_missing:                             # a value for missing category entries, so "missing" is a category
+  #   channel: unknown
+
+schema:
+  entity: account_id                          # one row (and one score) per entity per cutoff
+  timestamp: posted_at
+  size_columns: []                            # additive, non-negative: amount without direction, quantity, minutes
+  signed_columns: [signed_amount]             # additive, positive = in, negative = out
+  state_columns: [balance_after]              # levels read at each event: balance, limit, price
+  category_columns: [transaction_type, channel]
+  levels_below: [sub_account_id, authorized_user_id, counterparty_id]
+  levels_above: [relationship_id]             # small families only; a large group is a cohort: use peers
+  attribute_columns: [industry_code, region]  # describe the entity; nearly constant within it
+  event_subsets:                              # behaviours that get their own block
+    - name: payroll_in
+      column: transaction_type
+      values: [PAYROLL_CREDIT]
+    - name: card_spend
+      column: transaction_type
+      values: [CARD_PURCHASE]
+  recurring_stream_columns: [counterparty_id] # streams that should come at a steady pace
+
+rows:
+  rule: snapshots                             # snapshots | file | first_event_plus_days
+  latest_cutoff: "2026-10-01"                 # the scoring date; earlier cutoffs are for fitting
+  snapshot_count: 9
+  spacing_days: 30
+  eligibility_days: 90                        # only entities active in the 90 days before a cutoff get a row
+  # rule: file
+  # path: rows.csv                            # columns: the entity column and cutoff
+  # rule: first_event_plus_days               # each entity observed for a fixed period from its first event
+  # anchor_subset: card_purchases             # optional: start the period at the first event of this event_subsets entry
+  # days: auto                                # or a number of days
+  # entities_paths: [labelled.csv, to_score.csv]
+
+features:
+  recent_days: 30
+  prior_days: 60
+  trailing_window_days: [7, 14, 90, 180, 365]
+  decay_half_life_days: [7, 30, 90]
+  maximum_history_days: 365                   # every row reads the same length of history
+  horizon_days: 60                            # how far ahead the outcome looks
+  period_days: 30
+  period_count: 12
+  top_category_count: 8
+  recurring_minimum_active_days: 3
+  recurring_maximum_gap_variation: 0.5
+  recurring_overdue_factor: 1.5
+  include_cutoff_calendar_position: false     # true only when fit and score cutoffs cover the same dates
+  include_time_of_week: false                 # weekend, business-hours and night shares; keep only if it measures
+  peer_comparison_columns: [days_since_last_event, recent_share_of_event_count, decayed_event_rate_7_over_90_days]
+  peer_group_columns: [cutoff]
+  peer_minimum_group_size: 30
+  # Build every block that applies, then leave each family out once under Nori (SKILL.md, "Prune with Nori")
+  # and list here the ones whose removal helped on both replays.
+  skip_blocks: []
+
+custom_blocks: false                          # true adds EXTRA_BLOCKS from custom_blocks.py
+
+output:
+  directory: features_out
+
+checks:
+  leak_check_sample_size: 3
