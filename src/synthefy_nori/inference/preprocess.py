@@ -83,9 +83,21 @@ def _resolve_svd_device():
     return torch.device("cpu")
 
 
+#: The truncated SVD is fitted on the host, from the eigenvectors of the float64 Gram matrix XᵀX, when forming
+#: XᵀX takes at most this many multiply-adds (rows x columns²), and a projection runs on the host when it takes at
+#: most this many (rows x columns x components). Below this size the GPU SVD's transfers and synchronization cost
+#: more than the host's arithmetic, and the host result does not depend on the device.
+_MAX_HOST_SVD_MULTIPLY_ADDS = 1 << 28
+#: The host fit is kept only while the smallest kept eigenvalue of XᵀX is at least this fraction of the largest:
+#: singular values within a factor 1e5 of each other. Forming XᵀX squares the condition number, so beyond that the
+#: kept components would lose accuracy, and the exact SVD runs instead.
+_MIN_HOST_GRAM_EIGENVALUE_RATIO = 1e-10
+
+
 class _TorchTruncatedSVD(BaseEstimator, TransformerMixin):
-    """Drop-in for sklearn ``TruncatedSVD`` computing the exact truncated SVD on
-    GPU via ``torch.linalg.svd``.
+    """Drop-in for sklearn ``TruncatedSVD`` computing the exact truncated SVD: on the
+    host from XᵀX for small, well-conditioned inputs (``_fit_transform_from_host_gram``),
+    otherwise on GPU via ``torch.linalg.svd``.
 
     ``transform(X) == X @ components_.T`` and ``fit_transform`` returns ``U * S``
     — the same contract as sklearn's TruncatedSVD, with the same
@@ -115,9 +127,41 @@ class _TorchTruncatedSVD(BaseEstimator, TransformerMixin):
         self.fit_transform(X)
         return self
 
+    def _fit_transform_from_host_gram(self, Xnp: np.ndarray) -> np.ndarray | None:
+        """The exact truncated SVD from the host's ``eigh`` of XᵀX, or ``None`` where the GPU SVD should run.
+
+        The right singular vectors are the eigenvectors of XᵀX, and ``X @ V`` is ``U * S``. Returns ``None`` when
+        the input is too large for :data:`_MAX_HOST_SVD_MULTIPLY_ADDS`, not finite, or too ill-conditioned for
+        :data:`_MIN_HOST_GRAM_EIGENVALUE_RATIO`.
+        """
+        n, p = Xnp.shape
+        if n * p * p > _MAX_HOST_SVD_MULTIPLY_ADDS:
+            return None
+        k = max(1, min(int(self.n_components), p, n))
+        try:
+            eigenvalues, eigenvectors = np.linalg.eigh(Xnp.T @ Xnp)
+        except np.linalg.LinAlgError:
+            return None
+        order = np.argsort(eigenvalues)[::-1][:k]
+        kept_eigenvalues = eigenvalues[order]
+        if not np.isfinite(kept_eigenvalues).all() or not (
+            kept_eigenvalues[-1] >= _MIN_HOST_GRAM_EIGENVALUE_RATIO * kept_eigenvalues[0] > 0
+        ):
+            return None
+        projected = Xnp @ eigenvectors[:, order]
+        # svd_flip(u_based_decision=True), as in the GPU path: the largest-|.| entry of each U column is positive.
+        largest_rows = np.abs(projected).argmax(axis=0)
+        signs = np.sign(projected[largest_rows, np.arange(k)])
+        signs[signs == 0] = 1
+        self.components_ = (eigenvectors[:, order] * signs).T
+        return projected * signs
+
     def fit_transform(self, X, y=None):
         if os.environ.get("SYNTHEFY_GPU_SVD", "1") != "1":
             return self._sklearn_fallback(X)
+        host_output = self._fit_transform_from_host_gram(np.asarray(X, dtype=np.float64))
+        if host_output is not None:
+            return host_output
         try:
             Xnp = np.asarray(X, dtype=np.float64)
             n, p = Xnp.shape
@@ -144,7 +188,8 @@ class _TorchTruncatedSVD(BaseEstimator, TransformerMixin):
         Xnp = np.asarray(X, dtype=np.float64)
         # Projection matmul X @ components_.T is large on wide test sets; do it on
         # GPU when available (same result as numpy), else fall back to numpy.
-        if os.environ.get("SYNTHEFY_GPU_SVD", "1") == "1":
+        projection_multiply_adds = Xnp.shape[0] * self.components_.shape[1] * self.components_.shape[0]
+        if os.environ.get("SYNTHEFY_GPU_SVD", "1") == "1" and projection_multiply_adds > _MAX_HOST_SVD_MULTIPLY_ADDS:
             try:
                 dev = _resolve_svd_device()
                 if dev.type == "cuda":
