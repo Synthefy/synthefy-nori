@@ -34,6 +34,22 @@ def _safe_torch_load(path):
             return torch.load(path, map_location="cpu", weights_only=True)
 
 
+# The two_phase_config keys this release builds. The research tier records further switches there; a config that
+# turns one on is refused rather than built as a different model.
+_SUPPORTED_TWO_PHASE_KEYS = frozenset(
+    {
+        "target_tokens",
+        "row_layers",
+        "row_heads",
+        "row_hidden_dim",
+        "attention_policy",
+        "column_attention",
+        "column_inducing_points",
+        "feature_attention",
+        "row_readback_period",
+    }
+)
+
 # The attention-scale flags and their defaults. ``finalize_arch_config`` stamps
 # this table into every new checkpoint's ``model_config``; ``build_model`` falls
 # back to it for checkpoints saved before it did. One table, so the value a run
@@ -102,6 +118,7 @@ def finalize_arch_config(model_config: dict) -> dict:
         model_config["qass_mode"] = env_mode.strip().lower() if env_mode else resolve_qass_mode(model_config)
     for key, default in _ATTENTION_SCALE_DEFAULTS.items():
         model_config.setdefault(key, default)
+    model_config.setdefault("feature_group_circular", False)
     return model_config
 
 
@@ -113,7 +130,12 @@ def build_model(config: dict):
     # Training switches that only the research tier implements. Nori 1.5 records each of them
     # as off; refuse a config that turns one on rather than building a different model.
     enabled_unsupported_options = [
-        key for key in ("feature_group_circular", "use_column_deepset", "use_conditional_landmarks") if config.get(key)
+        key for key in ("use_column_deepset", "use_conditional_landmarks") if config.get(key)
+    ]
+    enabled_unsupported_options += [
+        f"two_phase_config.{key}"
+        for key, value in (config.get("two_phase_config") or {}).items()
+        if key not in _SUPPORTED_TWO_PHASE_KEYS and value
     ]
     if config.get("use_conditional_landmarks") is None and int(config.get("conditional_landmark_embedding_dim", 0)):
         enabled_unsupported_options.append("conditional_landmark_embedding_dim")
@@ -127,6 +149,13 @@ def build_model(config: dict):
     # agree between the preprocessing step (which builds the quantile edges) and the X encoder.
     preprocess_config_x = dict(config["preprocess_config_x"])
     encoder_config_x = dict(config["encoder_config_x"])
+    if encoder_config_x.get("RBF_config") is not None:
+        # The training code has computed the RBF kernels in float32 since 2026-11-18; checkpoints do not record
+        # it. The ones released before then keep their float64 kernels. Checkpoints that record a row read-back
+        # period (Model v3 from v11, ``nori-1-5`` 62M) were all trained after it.
+        rbf_config = dict(encoder_config_x["RBF_config"])
+        rbf_config.setdefault("kernel_in_model_dtype", "row_readback_period" in (config.get("two_phase_config") or {}))
+        encoder_config_x["RBF_config"] = rbf_config
     legacy_ple_bins = int(encoder_config_x.get("prompt_quantile_ple_bins", 0))
     preprocess_ple_bins = int(preprocess_config_x.get("prompt_quantile_ple_bins", 0))
     if legacy_ple_bins != preprocess_ple_bins:
@@ -154,6 +183,7 @@ def build_model(config: dict):
         hid_dim=config["hid_dim"],
         mask_prediction=config.get("mask_prediction", False),
         features_per_group=config["features_per_group"],
+        feature_group_circular=bool(config.get("feature_group_circular", False)),
         dropout=config["dropout"],
         pre_norm=config.get("pre_norm", True),
         activation=config.get("activation", "gelu"),
