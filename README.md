@@ -347,10 +347,16 @@ needed at all.
 ### Architecture
 
 Nori is a **FeaturesTransformer**. `nori-6m`, `nori-30m` and `nori-100m` share one
-architecture and differ in width and depth. `nori-1-5` (Nori 1.5, ~21M parameters) is Model v3: it adds a
+architecture and differ in width and depth. `nori-1-5` (Nori 1.5, ~62.6M parameters) is Model v3: it adds a
 two-phase encoder, a cell encoder followed by a separate row encoder, with
 query-key normalisation, and it uses its own default inference config (a
-4-member ensemble). All four alternate two kinds of attention:
+4-member ensemble). In its cell encoder each cell reads the context rows of its column
+through 512 inducing points instead of attending to every context row, so that step's cost
+grows with the row count rather than its square. Most of its parameters sit in the row
+encoder, which sees four tokens per row rather than one per cell. Its feature attention,
+where the cells of one row attend to each other, scales each query by the log of the number
+of cells times a learned factor between 0 and 2 that depends on the query (the within-row
+QASS gate), so how sharply a cell attends can differ from cell to cell. All four alternate two kinds of attention:
 
 - **Feature attention** learns relationships between columns.
 - **Sample attention** learns relationships between rows (context and query).
@@ -444,26 +450,33 @@ Reproduce (prints the results table and writes `benchmarks/plots/shap_speed.png`
 
 ## Benchmarks
 
-Mean and median R² across 95 public regression tasks from three suites. Nori 1.5 has the
-highest mean on every suite:
+Mean and median R² across 95 public regression tasks from three suites:
 
 | Suite | Datasets | Nori-6M | **Nori 1.5** | Nori-30M | Nori-100M |
 |-------|---------:|:-------:|:------------:|:--------:|:---------:|
-| TabArena | 13 | 0.8068 / 0.8772 | **0.8175 / 0.8939** | 0.8097 / 0.8831 | 0.8120 / 0.8901 |
-| TALENT | 71 | 0.7561 / 0.8918 | **0.7614 / 0.8939** | 0.7523 / 0.8942 | 0.7539 / 0.8944 |
-| OpenML | 11 | 0.6366 / 0.5719 | **0.6559 / 0.6265** | 0.6430 / 0.6190 | 0.6488 / 0.6313 |
-| **Overall** | **95** | 0.7492 / 0.8708 | **0.7569 / 0.8869** | 0.7475 / 0.8752 | 0.7497 / 0.8799 |
+| TabArena | 13 | 0.8069 / 0.8772 | **0.8211 / 0.8939** | 0.8098 / 0.8831 | 0.8120 / 0.8901 |
+| TALENT | 71 | 0.7561 / 0.8915 | 0.7500 / **0.8968** | 0.7525 / 0.8942 | 0.7539 / 0.8944 |
+| OpenML | 11 | 0.6367 / 0.5719 | **0.6583** / 0.6272 | 0.6435 / 0.6217 | 0.6488 / 0.6313 |
+| **Overall** | **95** | 0.7493 / 0.8705 | 0.7491 / **0.8939** | 0.7477 / 0.8752 | 0.7497 / 0.8799 |
 
-- **One sweep, one protocol.** Every column comes from one `synthefy-nori-eval` sweep on H100s
-  with the same code, each model on its own default inference config. Compare the columns with
-  each other, not with numbers from another sweep.
+- **Nori 1.5 has the highest median overall and the highest mean on TabArena and OpenML.**
+  Table by table it beats Nori-6M and Nori-30M by more than 0.001 R² on 74 of the 95 tasks
+  and trails each by that much on 4. Its TALENT and overall means are pulled down by one
+  table, `talent/CookbookReviews`, where Nori 1.5 scores R² −1.86 (Nori-6M −0.37, Nori-30M
+  −0.63). Without that table Nori 1.5's overall mean is 0.7769, against 0.7624 for Nori-30M
+  and 0.7611 for Nori-6M.
+- **One protocol.** Every column comes from `synthefy-nori-eval` with the same settings, one
+  H100 per model, each model on its own default inference config. Nori-6M, Nori 1.5 and
+  Nori-30M come from one sweep; Nori-100M is from the previous sweep, in which Nori-6M and
+  Nori-30M scored within 0.0003 of these numbers.
 - **`--max-elements-budget 2000000`, not the 8M default.** Nori-100M's key/value cache does not
   fit an 80 GB GPU at 8M on the long-context tables. The lower budget trims context on the
   largest tables for every model.
 - **95 tasks, not 96.** `talent/topo_2_1` is excluded, as in earlier tables.
-- **Speed.** Nori 1.5 runs 4 ensemble members instead of 8. On TabArena and TALENT it took 309 s
-  against 782 s for Nori-30M and 3,370 s for Nori-100M (separate H100s next to other jobs, so
-  approximate).
+- **Speed.** Fitting and predicting all of TabArena and TALENT took Nori 1.5 76 s, against
+  269 s for Nori-6M and 725 s for Nori-30M. It runs 4 ensemble members instead of 8, and in
+  its cell encoder each cell reads its column's context through 512 inducing points rather
+  than every context row, so it is faster than the 6M model on these tables.
 
 Large-context tables (common in TabArena) are the current focus of the
 large-table training stages.

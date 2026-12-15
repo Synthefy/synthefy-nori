@@ -13,7 +13,7 @@ never import Torch or `synthefy_nori`; only an explicit `mode="local"` call
 may lazily load the installed runtime.
 
 Nori is a tabular foundation model (`FeaturesTransformer`), shipped in four
-sizes — `nori-6m`, `nori-1-5`, `nori-30m`, `nori-100m` (~6M / ~21M / ~29M / ~98M
+sizes — `nori-6m`, `nori-1-5`, `nori-30m`, `nori-100m` (~6M / ~62.6M / ~29M / ~98M
 parameters; `nori-1-5` is Nori 1.5, the Model v3 release) — for
 **regression** via in-context learning. Given a few
 labeled context rows, it predicts on query rows in a single forward pass, with no
