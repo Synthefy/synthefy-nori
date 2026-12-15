@@ -1,0 +1,37 @@
+{
+  "model_type": "features-transformer",
+  "library_name": "synthefy-nori",
+  "pipeline_tag": "tabular-regression",
+  "checkpoint_file": "nori.pt",
+  "num_parameters": 62575969,
+  "architecture": "Model v3: two-phase encoder with induced column attention and a within-row query-scale gate",
+  "embed_dim": 128,
+  "hid_dim": 384,
+  "nlayers": 6,
+  "nhead": 4,
+  "features_per_group": 3,
+  "feature_group_circular": true,
+  "two_phase": {
+    "target_tokens": 4,
+    "row_layers": 16,
+    "row_heads": 8,
+    "row_hidden_dim": 1536,
+    "column_attention": "induced_v3",
+    "column_inducing_points": 512,
+    "feature_attention": "persistent_latents",
+    "row_readback_period": 4,
+    "attention_policy": {
+      "qk_normalization": "renormalize",
+      "context_label_scale": "fixed",
+      "reference_keys": 512,
+      "head_log_scale": true,
+      "qass_mode": "within_row_gate"
+    }
+  },
+  "block": "SwiGLU + RMSNorm + pre-norm (layer_arch=smf)",
+  "regression_head": "999-quantile pinball",
+  "inference_config": "model_v4_inference.json (4 members), stored in nori.pt",
+  "min_synthefy_nori_version": "0.26.0",
+  "_comment": "Architecture summary; weights and full training config are inside nori.pt. This file is also the Hub's download-counting query file.",
+  "training_recipe": "v11.8.4 tier 3 (slow EMA 0.9999, optimizer step 299,000)"
+}
