@@ -122,7 +122,7 @@ _GATEWAY_SLUG_PREFIX = "synthefy/"
 # Built from RELEASED_MODEL_NAMES, the one list of released names, so a new release needs no edit
 # here. Every selector names its size -- there is no bare "nori"/"synthefy/nori", so a slug never
 # silently changes which model it serves (``model=`` is required; see the constructor). "nori-6m" is
-# the ~6M base; "nori-1-5" is Nori 1.5, the ~21M Model v3 release; "nori-30m" is the ~29.2M variant;
+# the ~6M base; "nori-1-5" is Nori 1.5, the ~62.6M Model v3 release; "nori-30m" is the ~29.2M variant;
 # "nori-100m" is the ~98.3M variant. The raw gateway
 # slugs are listed too so they load the right checkpoint locally instead of being treated as a raw
 # HF repo. "nori-30m-thinking-medium" is the test-time-compute variant: hosted-API only, so its
@@ -1184,7 +1184,7 @@ class SynthefyNoriClient:
         Path appended to ``base_url`` for predictions (remote mode).
     model : str, REQUIRED
         Which Nori to run — there is no default; every request names a size. Pass a friendly
-        size selector — ``"nori-6m"`` (the ~6M base), ``"nori-1-5"`` (Nori 1.5, the ~21M
+        size selector — ``"nori-6m"`` (the ~6M base), ``"nori-1-5"`` (Nori 1.5, the ~62.6M
         Model v3 release), ``"nori-30m"`` (the ~29.2M variant), or ``"nori-100m"`` (the ~98.3M
         variant) —
         which selects both the remote gateway deployment and, in local mode, the checkpoint. A

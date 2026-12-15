@@ -134,7 +134,7 @@ Synthefy API if you'd rather not run it locally.
    from synthefy import SynthefyNoriClient
 
    # model is required -- name a size: "nori-100m" (~98.3M), "nori-30m" (~29.2M),
-   # "nori-1-5" (Nori 1.5, ~21M; needs synthefy-nori >= 0.22.0), or "nori-6m" (~6M base).
+   # "nori-1-5" (Nori 1.5, ~62.6M; needs synthefy-nori >= 0.26.0), or "nori-6m" (~6M base).
    client = SynthefyNoriClient(mode="local", model="nori-30m")   # runs on this machine, no API key
 
    y_pred = client.predict(
