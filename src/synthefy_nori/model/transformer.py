@@ -82,6 +82,7 @@ class FeaturesTransformer(nn.Module):
         feature_positional_embedding_num_slots: int = 1000,
         mask_prediction: bool = False,
         features_per_group: int = 2,
+        feature_group_circular: bool = False,
         dropout: float = 0,
         pre_norm: bool = False,
         activation: str = "gelu",
@@ -123,6 +124,11 @@ class FeaturesTransformer(nn.Module):
         self.features_per_group = int(features_per_group)
         if self.features_per_group < 1:
             raise ValueError("features_per_group must be at least 1")
+        # Circular grouping: one token per column, holding the columns 1, 2, 4, ... places after it (wrapping
+        # around). Off: disjoint adjacent groups of features_per_group columns. See _get_feature_tokens.
+        self.feature_group_circular = bool(feature_group_circular)
+        if self.feature_group_circular and self.features_per_group < 2:
+            raise ValueError("feature_group_circular requires features_per_group >= 2")
         self.dropout = dropout
         self.pre_norm = pre_norm
         self.activation = activation
@@ -315,6 +321,10 @@ class FeaturesTransformer(nn.Module):
                 max_num_classes=self.max_num_classes,
                 layer_norm_eps=self.layer_norm_eps,
                 attention_policy=two_phase.get("attention_policy"),
+                column_attention=str(two_phase.get("column_attention", "full")),
+                column_inducing_points=int(two_phase.get("column_inducing_points", 0)),
+                feature_attention=str(two_phase.get("feature_attention", "full")),
+                row_readback_period=two_phase.get("row_readback_period"),
                 device=self.device,
                 dtype=self.dtype,
             )
@@ -343,11 +353,22 @@ class FeaturesTransformer(nn.Module):
             else None
         )
 
+        # Under persistent latents (or no row read-back) the row state is the model's only output path, and the
+        # head widens to at least twice the row width; every other model keeps the hid_dim head.
+        decoder_hidden_dim = (
+            max(self.hid_dim, 2 * decoder_input_dim)
+            if isinstance(self.transformer_encoder, TwoPhaseEncoder)
+            and (
+                self.transformer_encoder.pure_row_stage
+                or self.transformer_encoder.feature_attention_kind == "persistent_latents"
+            )
+            else self.hid_dim
+        )
         self.reg_y_decoder = nn.Sequential(
-            nn.Linear(decoder_input_dim, self.hid_dim),
-            nn.LayerNorm(self.hid_dim),
+            nn.Linear(decoder_input_dim, decoder_hidden_dim),
+            nn.LayerNorm(decoder_hidden_dim),
             nn.GELU(),
-            nn.Linear(self.hid_dim, self.num_reg_quantiles),
+            nn.Linear(decoder_hidden_dim, self.num_reg_quantiles),
         )
         self.feature_decoder = (
             None
@@ -559,6 +580,7 @@ class FeaturesTransformer(nn.Module):
                 "num_used_features": preprocessed_x.get("_valid_feature_num"),
                 "mean_for_normalization": preprocessed_x.get("_norm_mean"),
                 "std_for_normalization": preprocessed_x.get("_norm_std"),
+                "feature_group_circular": self.feature_group_circular,
             },
         }
 
@@ -575,7 +597,7 @@ class FeaturesTransformer(nn.Module):
             # but process_4_x must never let an infinity reach the numeric encoder.
             "mask": (~torch.isfinite(x)).to(torch.int32).to(x.device),
         }
-        feature_to_add = (-num_feature) % self.features_per_group
+        feature_to_add = 0 if self.feature_group_circular else (-num_feature) % self.features_per_group
         if feature_to_add > 0:
             for k in ("data", "mask"):
                 value = x_dict[k]
@@ -596,14 +618,24 @@ class FeaturesTransformer(nn.Module):
         for k in ("data", "mask"):
             value = x_dict[k]
             assert isinstance(value, torch.Tensor)
-            x_dict[k] = value.reshape(
-                batch_size,
-                seq_len,
-                value.shape[2] // self.features_per_group,
-                self.features_per_group,
-            )
+            x_dict[k] = self._get_feature_tokens(value)
         x_dict["eval_pos"] = eval_pos
         return x_dict, feature_to_add
+
+    def _get_feature_tokens(self, value: torch.Tensor) -> torch.Tensor:
+        """Return ``value`` ``[batch, rows, features]`` grouped into feature tokens ``[batch, rows, tokens, group]``.
+
+        Disjoint grouping splits the (padded) columns into adjacent groups of ``features_per_group``. Circular
+        grouping emits one token per column holding the columns at offsets ``2**i`` (1, 2, 4, ...) after it, with
+        wraparound, so it needs no padding and the token count equals the column count.
+        """
+        batch_size, seq_len, num_features = value.shape
+        if not self.feature_group_circular:
+            return value.reshape(batch_size, seq_len, num_features // self.features_per_group, self.features_per_group)
+        return torch.stack(
+            [torch.roll(value, shifts=-(2**index), dims=2) for index in range(self.features_per_group)],
+            dim=-1,
+        )
 
     def _slice_preprocessed_x(
         self,

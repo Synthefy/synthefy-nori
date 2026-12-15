@@ -323,6 +323,13 @@ class QASSMaxScaling(nn.Module):
 
     This keeps the scaling positive and initializes to SSMax-like behavior
     (base=0, gate=0 -> q_scaled = q * log(n)).
+
+    ``gate_only`` keeps log(n) fixed and learns only the bounded query gate:
+
+      q_scaled = q * log(n) * [1 + tanh(gate(q))]
+
+    The gate is per channel (``head_dim`` outputs, shared across heads), so it can
+    change the query's direction as well as its length.
     """
 
     def __init__(
@@ -342,6 +349,7 @@ class QASSMaxScaling(nn.Module):
         #   - "log_only":  q * log(n)                  (no learned components)
         #   - "base_only": q * base_scale              (no query gate)
         #   - "full":      q * base_scale * gate_scale
+        #   - "gate_only": q * log(n) * gate_scale      (no learned function of n)
         # Honoring it is required for older "log_only" checkpoints that still
         # carry trained base/gate weights: running them "full" silently applies
         # the wrong attention temperature.
@@ -356,10 +364,10 @@ class QASSMaxScaling(nn.Module):
         if qass_mode is None:
             qass_mode = os.environ.get("SYNTHEFY_QASS_MODE", "full")
         self.qass_mode = str(qass_mode).strip().lower()
-        if self.qass_mode not in {"full", "base_only", "log_only"}:
+        if self.qass_mode not in {"full", "base_only", "log_only", "gate_only"}:
             raise ValueError(
                 "qass_mode (argument or SYNTHEFY_QASS_MODE) must be one of "
-                f"full, base_only, log_only; got {self.qass_mode!r}"
+                f"full, base_only, log_only, gate_only; got {self.qass_mode!r}"
             )
 
         # Build both historical components in their original order before
@@ -381,8 +389,8 @@ class QASSMaxScaling(nn.Module):
             nn.GELU(),
             nn.Linear(hidden_dim, head_dim, device=device, dtype=dtype),
         )
-        self.base_mlp = legacy_base_mlp if self.qass_mode != "log_only" else None
-        self.gate_mlp = legacy_gate_mlp if self.qass_mode == "full" else None
+        self.base_mlp = legacy_base_mlp if self.qass_mode in {"base_only", "full"} else None
+        self.gate_mlp = legacy_gate_mlp if self.qass_mode in {"full", "gate_only"} else None
 
         # Start from SSMax-like behavior: base=0 -> log(n), gate=0 -> 1.
         if self.base_mlp is not None:
@@ -391,6 +399,11 @@ class QASSMaxScaling(nn.Module):
         if self.gate_mlp is not None:
             nn.init.zeros_(self.gate_mlp[-1].weight)
             nn.init.zeros_(self.gate_mlp[-1].bias)
+        # Whether loading drops base/gate weights this mode does not read. Only old dense
+        # checkpoints carry such dead weights; the two-phase encoder, which never saved any,
+        # turns this off so a learned gate missing from the live model fails a strict load
+        # instead of being silently thrown away.
+        self.drops_unread_legacy_weights = True
 
     def _load_from_state_dict(
         self,
@@ -411,9 +424,10 @@ class QASSMaxScaling(nn.Module):
         errors for every live architecture tensor.
         """
         ignored_prefixes = []
-        if self.base_mlp is None:
+        drops_unread_legacy_weights = getattr(self, "drops_unread_legacy_weights", True)
+        if drops_unread_legacy_weights and self.base_mlp is None:
             ignored_prefixes.append(f"{prefix}base_mlp.")
-        if self.gate_mlp is None:
+        if drops_unread_legacy_weights and self.gate_mlp is None:
             ignored_prefixes.append(f"{prefix}gate_mlp.")
         if ignored_prefixes:
             state_dict = state_dict.copy()
@@ -446,6 +460,9 @@ class QASSMaxScaling(nn.Module):
         log_n = torch.tensor(math.log(float(max(key_len, 2))), device=q.device, dtype=q.dtype)
         if self.qass_mode == "log_only":
             return q * log_n.view(1, 1, 1, 1)
+        if self.qass_mode == "gate_only":
+            assert self.gate_mlp is not None
+            return q * log_n.view(1, 1, 1, 1) * (1.0 + torch.tanh(self.gate_mlp(q)))
         assert self.base_mlp is not None
         base_delta = self.base_mlp(log_n.view(1, 1)).view(1, 1, self.num_heads, self.head_dim)
         base_scale = log_n.view(1, 1, 1, 1) * (1.0 + torch.tanh(base_delta))
@@ -518,6 +535,9 @@ class MultiheadAttention(torch.nn.Module):
             self.attn_temperature = nn.Parameter(torch.ones(1, device=device, dtype=dtype if dtype else torch.float32))
         else:
             self.attn_temperature = None
+        # Learned per-head query scale (two-phase ``head_log_scale``). The two-phase encoder
+        # installs it after construction; None leaves the queries unscaled.
+        self.head_scale: nn.Parameter | None = None
 
         self.out_proj_weight = torch.nn.Parameter(
             torch.empty(self.num_heads, self.head_dim, self.embed_dim, device=self.device, dtype=self.dtype)
@@ -563,12 +583,17 @@ class MultiheadAttention(torch.nn.Module):
         - Learnable temperature (if enabled): a per-layer scalar nn.Parameter,
           initialized to 1.0, multiplied via .abs() for positivity. Lets the
           model learn per-layer attention sharpness.
+        - Per-head scale (if installed, see ``head_scale``): multiplies each
+          head's queries by its learned scalar.
 
         For static-shape tracing under torch.compile, n_keys is a Python int
         (one trace per shape bucket), so math.log is constant in the trace.
         Returns Q multiplied by the factor — or Q unchanged when both flags
         are off.
         """
+        head_scale = getattr(self, "head_scale", None)
+        if head_scale is not None:
+            q = q * head_scale.to(q.dtype).view(*([1] * (q.ndim - 2)), self.num_heads, 1)
         if not self.use_logn_attention and not self.use_learnable_attn_temperature:
             return q
 
@@ -1068,6 +1093,8 @@ class MultiheadAttention(torch.nn.Module):
         calculate_sample_attention: bool = False,
         calculate_feature_attention: bool = False,
         qassmax_scale_keys: int | None = None,
+        *,
+        folded_input_projection: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """
         x: [batch_size, seq_len, feature, embed_dim]
@@ -1075,7 +1102,12 @@ class MultiheadAttention(torch.nn.Module):
         copy_first_head: Reuse the results from the first attention head
         qassmax_scale_keys: Separate Q/KV attention only. Replaces the key count in the QASS log-n query scale
             (an integer of at least 2); the attention still runs over every key. None uses the number of keys.
+        folded_input_projection: Separate Q/KV attention only. The K/V projection already multiplied by the
+            projection that produced ``x_kv``, shaped ``[2 * embed_dim, x_kv width]``. ``x_kv`` is then the narrower
+            input of that projection, which is never materialized at ``embed_dim`` (the two-phase row read-back).
         """
+        if folded_input_projection is not None and (self.qkv_combined or copy_first_head_kv):
+            raise ValueError("folded_input_projection is only valid for separate Q/KV attention without MQA")
         if qassmax_scale_keys is not None:
             if self.qkv_combined:
                 raise ValueError("qassmax_scale_keys is only valid for separate Q/KV attention")
@@ -1117,7 +1149,23 @@ class MultiheadAttention(torch.nn.Module):
                 ).view(*x.shape[:-1], self.num_heads, self.head_dim)
             else:
                 q = torch.einsum("... s, h d s -> ... h d", x, self.q_proj_weight)
-            if copy_first_head_kv:
+            if folded_input_projection is not None:
+                if folded_input_projection.shape != (2 * self.embed_dim, x_kv.shape[-1]):
+                    raise ValueError(
+                        f"folded_input_projection must be [{2 * self.embed_dim}, {x_kv.shape[-1]}], "
+                        f"got {tuple(folded_input_projection.shape)}"
+                    )
+                if use_linear_projection:
+                    kv = torch.nn.functional.linear(x_kv, folded_input_projection).view(
+                        *x_kv.shape[:-1], 2, self.num_heads, self.head_dim
+                    )
+                else:
+                    kv = torch.einsum(
+                        "... s, j h d s -> ... j h d",
+                        x_kv,
+                        folded_input_projection.view(2, self.num_heads, self.head_dim, x_kv.shape[-1]),
+                    )
+            elif copy_first_head_kv:
                 kv_weights = self.kv_proj_weight[:, :1]
                 kv = torch.einsum("... s, j h d s -> ... j h d", x_kv, kv_weights)
             elif use_linear_projection:

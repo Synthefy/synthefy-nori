@@ -1,8 +1,9 @@
-"""Model v3 (Nori 1.5) inference support: the two-phase encoder and its tokenizer hooks.
+"""Model v3 (Nori 1.5) support: the two-phase encoder and its tokenizer hooks.
 
-This tier carries Model v3 for inference only. The checks here cover what the port adds and
-what it must leave alone: the two-phase forward, the prompt-quantile PLE tokenizer, the
-options the loader refuses, and that dense checkpoints still build the original modules.
+The checks here cover what the port adds and what it must leave alone: the two-phase forward
+(the first Model v3 layout and the 62M layout of induced column attention, persistent latents
+and periodic read-backs), its gradients, the prompt-quantile PLE tokenizer, circular feature
+groups, the options the loader refuses, and that dense checkpoints still build the original modules.
 """
 
 from __future__ import annotations
@@ -14,11 +15,31 @@ import pytest
 import torch
 
 from synthefy_nori.configs import DEFAULT_MODEL_CONFIG, config_path
-from synthefy_nori.model.encoders import MaskEmbEncoder, PromptQuantilePLEEncoder
+from synthefy_nori.model import two_phase
+from synthefy_nori.model.encoders import _TIE_HASH_WEIGHTS, MaskEmbEncoder, PromptQuantilePLEEncoder
 from synthefy_nori.model.layer import MultiheadAttention
 from synthefy_nori.utils.loading import build_model, finalize_arch_config
 
 SMALL_TWO_PHASE_CONFIG = {"target_tokens": 2, "row_layers": 3, "row_heads": 4, "row_hidden_dim": 96}
+# The 62M ``nori-1-5`` layout, scaled down: induced column attention, persistent-latents feature attention,
+# a read-back on every second row layer, and the attention policy the 62M records.
+SMALL_PERSISTENT_LATENTS_CONFIG = {
+    "target_tokens": 4,
+    "row_layers": 4,
+    "row_heads": 4,
+    "row_hidden_dim": 192,
+    "column_attention": "induced_v3",
+    "column_inducing_points": 6,
+    "feature_attention": "persistent_latents",
+    "row_readback_period": 2,
+    "attention_policy": {
+        "qk_normalization": "renormalize",
+        "context_label_scale": "fixed",
+        "reference_keys": 8,
+        "head_log_scale": True,
+        "qass_mode": "within_row_gate",
+    },
+}
 
 
 def _get_small_two_phase_model_config(mask_prediction: bool = False, *, features_per_group: int = 1) -> dict:
@@ -54,6 +75,28 @@ def _get_small_two_phase_model_config(mask_prediction: bool = False, *, features
     config["preprocess_config_x"]["num_features"] = features_per_group
     config["encoder_config_x"]["num_features"] = features_per_group
     return finalize_arch_config(config)
+
+
+def _get_small_persistent_latents_model_config(row_readback_period: int = 2) -> dict:
+    """Return a small regression config in the 62M layout: circular groups of 3, "random" PLE ties.
+
+    ``row_readback_period`` 0 gives the variant with no row read-back, whose last cell layer gathers twice.
+    """
+    config = _get_small_two_phase_model_config(features_per_group=3)
+    config["feature_group_circular"] = True
+    config["two_phase_config"] = copy.deepcopy(SMALL_PERSISTENT_LATENTS_CONFIG)
+    config["two_phase_config"]["row_readback_period"] = row_readback_period
+    config["encoder_config_x"]["prompt_quantile_ple_tie_code"] = "random"
+    return config
+
+
+def _get_small_table(batch: int = 1, rows: int = 16, features: int = 5, eval_pos: int = 10):
+    """Return ``(x, y)``: a random table with a tied column and a missing cell, and its context labels."""
+    torch.manual_seed(0)
+    x = torch.randn(batch, rows, features)
+    x[:, :, 1] = torch.randint(0, 2, (batch, rows)).float()  # ties, so the "random" PLE code is exercised
+    x[:, 3, 2] = float("nan")
+    return x, torch.randn(batch, eval_pos)
 
 
 def test_two_phase_model_is_regression_only():
@@ -147,7 +190,6 @@ def test_rbf_options_this_release_lacks_are_refused(option, value):
 @pytest.mark.parametrize(
     "option,value",
     [
-        ("feature_group_circular", True),
         ("use_column_deepset", True),
         ("use_conditional_landmarks", True),
         ("task_type", "cls"),
@@ -222,3 +264,130 @@ def test_fixed_context_label_scale_changes_only_the_context_rows_of_the_first_la
         broken_config = copy.deepcopy(default_config)
         broken_config["two_phase_config"]["attention_policy"] = {"qk_normalization": "non_affine"}
         build_model(broken_config)
+
+
+@pytest.mark.parametrize(
+    "option,value,message",
+    [
+        ("column_inducing_dynamic", True, "does not support"),
+        ("stage_a_pair_interaction", True, "does not support"),
+        ("column_attention", "induced", "column_attention must be one of"),
+    ],
+)
+def test_research_only_two_phase_options_are_refused(option, value, message):
+    config = _get_small_persistent_latents_model_config()
+    config["two_phase_config"][option] = value
+    with pytest.raises(ValueError, match=message):
+        build_model(config)
+
+
+@pytest.mark.parametrize("policy_option,value", [("qass_mode", "full"), ("bounded_query_scale", True)])
+def test_research_only_attention_policy_options_are_refused(policy_option, value):
+    config = _get_small_persistent_latents_model_config()
+    config["two_phase_config"]["attention_policy"][policy_option] = value
+    with pytest.raises(NotImplementedError, match=policy_option):
+        build_model(config)
+
+
+def test_circular_groups_hold_the_columns_one_two_and_four_places_after_each_column():
+    model = build_model(_get_small_persistent_latents_model_config())
+    columns = torch.arange(5.0).view(1, 1, 5)
+    tokens = model._get_feature_tokens(columns)
+    assert tokens.shape == (1, 1, 5, 3)
+    assert tokens[0, 0].tolist() == [[1, 2, 4], [2, 3, 0], [3, 4, 1], [4, 0, 2], [0, 1, 3]]
+
+
+@pytest.mark.parametrize("row_readback_period", [2, 0])
+def test_persistent_latents_model_loads_its_own_state_dict_strictly(row_readback_period):
+    config = _get_small_persistent_latents_model_config(row_readback_period)
+    keys = build_model(config).state_dict()
+    rebuilt = build_model(config)
+    rebuilt.load_state_dict(keys, strict=True)
+    encoder = rebuilt.transformer_encoder
+    assert any(key.endswith("column_attention.inducing") for key in keys)
+    assert any(".qassmax.gate_mlp." in key for key in keys)
+    assert any(key.endswith(".head_scale") for key in keys)
+    assert encoder.pure_row_stage == (row_readback_period == 0)
+    assert (encoder.cell_to_row is None) == encoder.pure_row_stage
+    assert any(key.endswith("feature_attention.latent_mix.weight") for key in keys) == encoder.pure_row_stage
+    # The row state is the only output path, so the head is at least twice the row width.
+    assert rebuilt.reg_y_decoder[0].out_features == 2 * encoder.width
+
+
+@pytest.mark.parametrize("row_readback_period", [2, 0])
+def test_persistent_latents_query_rows_never_see_each_other(row_readback_period):
+    model = build_model(_get_small_persistent_latents_model_config(row_readback_period)).eval()
+    x, y = _get_small_table()
+    with torch.no_grad():
+        full = model(x=x, y=y, eval_pos=10, task_type="reg")
+        x_alt = x.clone()
+        x_alt[0, 15] = torch.randn(5)  # perturb the last query row only
+        alt = model(x=x_alt, y=y, eval_pos=10, task_type="reg")
+    assert full.shape == (1, 6, 9)
+    assert torch.allclose(full[:, :-1], alt[:, :-1], atol=1e-5)
+    assert not torch.allclose(full[:, -1], alt[:, -1], atol=1e-5)
+
+
+def test_folded_readback_matches_the_unfolded_readback(monkeypatch):
+    model = build_model(_get_small_persistent_latents_model_config()).eval()
+    x, y = _get_small_table(rows=40)  # 40 rows x 5 columns = 200 cells, above the folding threshold
+    with torch.no_grad():
+        folded = model(x=x, y=y, eval_pos=10, task_type="reg")
+        monkeypatch.setattr(two_phase, "READBACK_KV_FOLD_MIN_CELLS", 10**9)
+        unfolded = model(x=x, y=y, eval_pos=10, task_type="reg")
+    assert model.transformer_encoder.folds_readback_projection
+    assert not torch.equal(folded, unfolded)  # the two paths really differ in their arithmetic
+    torch.testing.assert_close(folded, unfolded, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("row_readback_period", [2, 0])
+@pytest.mark.parametrize("rows", [20, 40])
+def test_chunked_forward_matches_forward(row_readback_period, rows):
+    encoder = build_model(_get_small_persistent_latents_model_config(row_readback_period)).eval().transformer_encoder
+    torch.manual_seed(0)
+    cells = torch.randn(1, rows, 5, encoder.cell_dim)
+    y = torch.cat((torch.randn(1, 12), torch.full((1, rows - 12), float("nan"))), dim=1)
+    with torch.no_grad():
+        expected = encoder(cells, y, 12)[0]
+    chunked = encoder.forward_chunked(
+        cells.clone(), y, 12, row_chunk=7, column_chunk=2, compute_device=torch.device("cpu")
+    )
+    torch.testing.assert_close(chunked, expected, rtol=1e-5, atol=1e-5)
+
+
+def test_gradients_reach_the_new_parameters_and_checkpointing_keeps_them():
+    """Fine-tuning trains this model through backward(): every new parameter must get a gradient,
+    and gradient checkpointing must leave the gradients unchanged."""
+    model = build_model(_get_small_persistent_latents_model_config())
+    model.eval()
+    x, y = _get_small_table(batch=2, rows=24)
+    gradients = []
+    for gradient_checkpointing in (False, True):
+        model.zero_grad(set_to_none=True)
+        model.transformer_encoder.train(gradient_checkpointing)
+        model.transformer_encoder.gradient_checkpointing = gradient_checkpointing
+        model(x=x, y=y, eval_pos=10, task_type="reg").square().mean().backward()
+        gradients.append({name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None})
+    plain, checkpointed = gradients
+    # The gate MLP's output layer starts at zero, so at initialization only that layer gets a gradient.
+    for suffix in (".inducing", ".qassmax.gate_mlp.2.weight", ".head_scale", "feature_attention.target_mix.weight"):
+        names = [name for name in plain if name.endswith(suffix)]
+        assert names, suffix
+        assert all(plain[name].abs().sum() > 0 for name in names), suffix
+    assert plain.keys() == checkpointed.keys()
+    for name in plain:
+        torch.testing.assert_close(checkpointed[name], plain[name], rtol=1e-5, atol=1e-7)
+
+
+def test_random_tie_code_places_each_tied_value_on_a_ramp_and_leaves_untied_bins_alone():
+    reference = {"edges": torch.tensor([[[[0.0, 1.0, 1.0, 1.0, 1.0, 2.0]]]])}
+    values = torch.tensor([0.5, 1.0, 1.0, 1.5]).view(1, 4, 1, 1)
+    weights = _TIE_HASH_WEIGHTS
+    ramp = PromptQuantilePLEEncoder.encode(values, reference, tie_code="ramp").squeeze()
+    random = PromptQuantilePLEEncoder.encode(values, reference, tie_code="random", tie_weights=weights).squeeze()
+    torch.testing.assert_close(random, PromptQuantilePLEEncoder.encode(values, reference, "random", weights).squeeze())
+    tied_block = random[1, 1:4]
+    # A value on the tied boundary fills the block like a ramp from a pseudo-random position: non-increasing in [0, 1].
+    assert ((tied_block >= 0) & (tied_block <= 1)).all() and (tied_block.diff() <= 0).all()
+    assert torch.equal(random[:, [0, 4]], ramp[:, [0, 4]])
+    assert torch.equal(random[[0, 3]], ramp[[0, 3]])

@@ -128,10 +128,15 @@ class RBFembedding(nn.Module):
         use_learn_embeddings: bool = False,
         as_tokenizer: bool = False,
         use_original_features: bool = False,
+        kernel_in_model_dtype: bool = False,
         dtype: torch.dtype = torch.float32,
     ):
         super().__init__()
         self.dtype = dtype
+        # The scientific decomposition runs in float64 (float32 on MPS). The Gaussian kernels do too, unless
+        # ``kernel_in_model_dtype``: then they run in ``dtype``, as the training code has computed them since
+        # 2026-11-18.
+        self.kernel_in_model_dtype = bool(kernel_in_model_dtype)
         self.n_kernels = n_kernels
         self.exponent_digits = exponent_digits
         self.as_tokenizer = as_tokenizer
@@ -246,9 +251,15 @@ class RBFembedding(nn.Module):
             exp_i = None
             x_scaled = x_work
 
-        centers = self.centers.to(work_dtype)
+        if self.kernel_in_model_dtype:
+            x_scaled = x_scaled.to(self.dtype)
+            centers = self.centers.to(device=x_scaled.device, dtype=self.dtype)
+            sigma = self.sigma.to(dtype=self.dtype)
+        else:
+            centers = self.centers.to(work_dtype)
+            sigma = self.sigma
         diff = x_scaled.unsqueeze(-1) - centers.view((1,) * x_scaled.dim() + (self.n_kernels,))
-        rbf = torch.exp(-(diff**2) / (2 * (self.sigma**2))).to(self.dtype)
+        rbf = torch.exp(-(diff**2) / (2 * (sigma**2))).to(self.dtype)
 
         if self.gate_mlp is not None:
             sign_idx = (x_work < 0).to(torch.long)
@@ -307,7 +318,23 @@ class PBLDEmbedding(nn.Module):
 
 
 # How PromptQuantilePLEEncoder.encode codes zero-width (tied-boundary) bins; "zero" is the legacy code.
-PLE_TIE_CODES = ("zero", "ramp")
+PLE_TIE_CODES = ("zero", "ramp", "random")
+# Hash behind the "random" tie code: with a fixed random weight w_c in [0, 1) per column, the row hash is
+# sum_c frac(value_c * scale * (1 + w_c)) and a cell sits at frac(row * mix * (1 + w_c) + w_c). The weights are a
+# table of seeded 31-bit integers indexed by column modulo its length. These constants are part of the trained
+# model: changing any of them changes the codes a "random" checkpoint was trained on.
+_TIE_HASH_SCALE = 7919.0
+_TIE_HASH_MIX = 104729.0
+_TIE_HASH_WEIGHT_COUNT = 4096
+
+
+def _get_tie_hash_weight_table() -> torch.Tensor:
+    """Return the seeded int32 column-weight table of the "random" tie code's row hash."""
+    generator = torch.Generator().manual_seed(20261122)
+    return torch.randint(0, 2**31 - 1, (_TIE_HASH_WEIGHT_COUNT,), generator=generator, dtype=torch.int32)
+
+
+_TIE_HASH_WEIGHTS = _get_tie_hash_weight_table()
 
 
 class PromptQuantilePLEEncoder(nn.Module):
@@ -407,6 +434,7 @@ class PromptQuantilePLEEncoder(nn.Module):
         x: torch.Tensor,
         reference: dict[str, torch.Tensor],
         tie_code: str = "zero",
+        tie_weights: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Return cumulative PLE coordinates for ``x``.
 
@@ -422,6 +450,14 @@ class PromptQuantilePLEEncoder(nn.Module):
           bin. A value equal to a tied block of ``k`` zero-width bins gets
           ``1 - (j + 0.5) / k`` on the block's ``j``-th bin, spreading it evenly
           over the block.
+        - ``"random"``: like ``"ramp"``, but a value equal to a tied block sits
+          at one pseudo-random position ``u`` in the block and gets
+          ``clamp(u * k - j, 0, 1)`` on its ``j``-th bin, so equal values in
+          different rows get different codes. ``u`` hashes the cell's whole row
+          and its column, so the code is a deterministic function of the data.
+          ``"ramp"`` is this code's expectation over ``u``. ``tie_weights`` is
+          the hash's column table (:class:`MaskEmbEncoder` holds one on the
+          model's device); ``None`` uses the module default.
 
         Columns without ties encode identically under every code.
         """
@@ -440,6 +476,11 @@ class PromptQuantilePLEEncoder(nn.Module):
         valid_values = torch.isfinite(values)
         if tie_code == "ramp":
             tied = PromptQuantilePLEEncoder._get_ramp_tied_coordinates(values, left, nonzero_width)
+        elif tie_code == "random":
+            positions = PromptQuantilePLEEncoder._get_row_hash_positions(x, tie_weights)
+            tied = PromptQuantilePLEEncoder._get_ramp_tied_coordinates(
+                values, left, nonzero_width, positions.permute(0, 2, 3, 1).unsqueeze(-1)
+            )
         else:
             tied = torch.zeros_like(coordinates)
         coordinates = torch.where(nonzero_width.unsqueeze(-2), coordinates, tied)
@@ -447,12 +488,35 @@ class PromptQuantilePLEEncoder(nn.Module):
         return coordinates.permute(0, 3, 1, 2, 4).contiguous()
 
     @staticmethod
+    def _get_row_hash_positions(x: torch.Tensor, tie_weights: torch.Tensor | None = None) -> torch.Tensor:
+        """Return pseudo-random positions in [0, 1) for ``x`` [B, S, G, F]: a hash of each cell's row and column."""
+
+        device = x.device
+        # MPS has no float64; hash on the CPU there so Apple GPUs get the same positions.
+        if device.type == "mps":
+            x = x.cpu()
+        table = (_TIE_HASH_WEIGHTS if tie_weights is None else tie_weights).to(device=x.device)
+        groups, features = x.shape[2], x.shape[3]
+        column = torch.arange(groups * features, device=x.device) % table.shape[0]
+        weight = (table[column].to(torch.float64) / 2147483648.0).view(groups, features)
+        values = torch.nan_to_num(x.detach().to(torch.float64), nan=0.0, posinf=0.0, neginf=0.0)
+        phase = values * (_TIE_HASH_SCALE * (1.0 + weight))
+        row = (phase - phase.floor()).sum(dim=(2, 3), keepdim=True)
+        position = row * (_TIE_HASH_MIX * (1.0 + weight)) + weight
+        return (position - position.floor()).to(device=device, dtype=torch.promote_types(x.dtype, torch.float32))
+
+    @staticmethod
     def _get_ramp_tied_coordinates(
         values: torch.Tensor,
         left: torch.Tensor,
         nonzero_width: torch.Tensor,
+        positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Return the ramp coordinates of zero-width bins (see ``encode``) for ``values`` [..., S, 1], edges [..., B]."""
+        """Return the coordinates of zero-width bins (see ``encode``) for ``values`` [..., S, 1], edges [..., B].
+
+        ``positions`` [..., S, 1] places each tied value inside its block (the "random" code); ``None`` returns the
+        ramp, its expectation.
+        """
 
         tied_bin = ~nonzero_width
         n_bins = left.shape[-1]
@@ -468,7 +532,10 @@ class PromptQuantilePLEEncoder(nn.Module):
         end_index = end_index.flip(-1).cummin(dim=-1).values.flip(-1)
         block_length = (end_index - start_index + 1).clamp(min=1).to(values.dtype)
         offset = (bin_index - start_index).to(values.dtype)
-        at_value = (1.0 - (offset + 0.5) / block_length).unsqueeze(-2)
+        if positions is None:
+            at_value = (1.0 - (offset + 0.5) / block_length).unsqueeze(-2)
+        else:
+            at_value = (positions * block_length.unsqueeze(-2) - offset.unsqueeze(-2)).clamp(0.0, 1.0)
 
         boundary = left.unsqueeze(-2)
         above = values > boundary
@@ -521,6 +588,8 @@ class MaskEmbEncoder(nn.Module):
         self.prompt_quantile_ple_tie_code = str(prompt_quantile_ple_tie_code)
         if self.prompt_quantile_ple_tie_code not in PLE_TIE_CODES:
             raise ValueError(f"prompt_quantile_ple_tie_code must be one of {PLE_TIE_CODES}")
+        # The "random" code's hash table, kept on the model's device; not part of the checkpoint.
+        self.register_buffer("prompt_quantile_ple_tie_weights", _TIE_HASH_WEIGHTS.clone(), persistent=False)
         if self.prompt_quantile_ple_bins < 0:
             raise ValueError("prompt_quantile_ple_bins cannot be negative")
         if self.prompt_quantile_ple_bins == 1:
@@ -580,6 +649,7 @@ class MaskEmbEncoder(nn.Module):
                 use_learn_embeddings=RBF_config["use_learn_embeddings"],
                 center_range=(0.0, 10.0),
                 use_original_features=RBF_config["use_original_features"],
+                kernel_in_model_dtype=bool(RBF_config.get("kernel_in_model_dtype", False)),
                 as_tokenizer=True,
             )
         elif numeric_embed_type == "PBLD":
@@ -618,7 +688,10 @@ class MaskEmbEncoder(nn.Module):
             if not isinstance(reference, dict):
                 raise TypeError("prompt-quantile PLE reference is required when the tokenizer is enabled")
             ple = PromptQuantilePLEEncoder.encode(
-                x.squeeze(-1), reference, tie_code=self.prompt_quantile_ple_tie_code
+                x.squeeze(-1),
+                reference,
+                tie_code=self.prompt_quantile_ple_tie_code,
+                tie_weights=self.prompt_quantile_ple_tie_weights,
             ).to(x_emb.dtype)
             x_emb = torch.cat((x_emb, ple), dim=-1)
 
