@@ -24,6 +24,8 @@ from synthefy_nori.configs import (
     DEFAULT_INFERENCE_CONFIG,
     DEFAULT_MODEL_CONFIG,
     MODEL_V3_INFERENCE_CONFIG,
+    MODEL_V4_INFERENCE_CONFIG,
+    QASS_WITHIN_ROW_GATE_MODE,
     config_path,
     get_default_inference_config_name,
     get_inference_config_digest,
@@ -84,7 +86,7 @@ def test_no_source_file_writes_the_config_name_by_hand():
     """
     src = pathlib.Path(__file__).resolve().parents[1] / "src" / "synthefy_nori"
     owner = src / "configs" / "__init__.py"
-    names = (DEFAULT_INFERENCE_CONFIG, MODEL_V3_INFERENCE_CONFIG)
+    names = (DEFAULT_INFERENCE_CONFIG, MODEL_V3_INFERENCE_CONFIG, MODEL_V4_INFERENCE_CONFIG)
     offenders = [
         str(p.relative_to(src))
         for p in src.rglob("*.py")
@@ -219,7 +221,7 @@ def test_eval_wrapper_without_a_config_uses_the_config_stored_in_the_checkpoint(
 
 
 def test_predictor_without_a_config_uses_the_default_even_for_model_v3():
-    """The predictor never guesses a config from the architecture; only a stored config or a name selects one."""
+    """A Model v3 checkpoint without the within-row QASS gate gets the default when nothing selects a config."""
     model = torch.nn.Identity()
     model.two_phase_config = {"target_tokens": 2}
     predictor = NoriPredictor(device=torch.device("cpu"), model=model)
@@ -227,6 +229,15 @@ def test_predictor_without_a_config_uses_the_default_even_for_model_v3():
     assert predictor.inference_config == json.loads(pathlib.Path(config_path(DEFAULT_INFERENCE_CONFIG)).read_text())
     assert predictor.n_estimators == len(predictor.inference_config)
     assert len(predictor.preprocess_pipelines) == predictor.n_estimators
+
+
+def test_a_within_row_gate_checkpoint_without_a_config_uses_model_v4():
+    """The 62M model's architecture selects its config when neither the file nor a name does."""
+    model = torch.nn.Identity()
+    model.two_phase_config = {"target_tokens": 4, "attention_policy": {"qass_mode": QASS_WITHIN_ROW_GATE_MODE}}
+    predictor = NoriPredictor(device=torch.device("cpu"), model=model)
+
+    assert predictor.inference_config == _get_bundled_config_members(MODEL_V4_INFERENCE_CONFIG)
 
 
 def test_an_explicit_config_reaches_the_predictor():
