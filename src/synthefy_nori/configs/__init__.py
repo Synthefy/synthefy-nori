@@ -9,14 +9,15 @@ Two phases, and their artifacts are not interchangeable:
     carries no config of its own, unless its architecture selects
     ``model_v4_inference.json`` (:func:`get_architecture_default_inference_config_name`).
 ``model_v3_inference.json``
-    The 4-member ensemble that ``nori-1-5`` uses when the caller passes no config.
-    Bound to that model by name in :data:`INFERENCE_CONFIG_BY_MODEL_NAME`, and also
-    stored inside the released ``nori-1-5`` checkpoint (``ci/convert_checkpoint.py
-    --inference-config``), which is checked against this binding at load time.
+    The 4-member ensemble the 21M Nori 1.5 weights shipped with (synthefy-nori 0.22 to
+    0.25). Used when a caller passes it or a checkpoint stores it, as the 21M file does.
 ``model_v4_inference.json``
-    The 4-member ensemble of the 62M model (nori-62m-v11.8.4), and the default for every
-    checkpoint whose two-phase encoder uses the within-row QASS gate when neither the
-    checkpoint nor its name selects a config.
+    The 4-member ensemble that ``nori-1-5`` (the 62M v11.8.4 weights) uses when the caller
+    passes no config. Bound to that model by name in :data:`INFERENCE_CONFIG_BY_MODEL_NAME`,
+    and also stored inside the released ``nori-1-5`` checkpoint (``ci/convert_checkpoint.py
+    --inference-config``), which is checked against this binding at load time. Also the
+    default for every checkpoint whose two-phase encoder uses the within-row QASS gate when
+    neither the checkpoint nor its name selects a config.
 ``model_base.json``
     The training/architecture config — encoders, embedding sizes, RBF kernels.
     Consumed by ``training/cli.py``; not an inference config.
@@ -37,8 +38,8 @@ from importlib.resources import files
 #: The inference config for every model without its own entry in INFERENCE_CONFIG_BY_MODEL_NAME.
 DEFAULT_INFERENCE_CONFIG = "default_inference.json"
 
-#: The inference config ``nori-1-5`` defaults to: the fixed four-member set selected on the
-#: 21M v8.5.2 204k checkpoint (nori-monorepo PR 432, ``204k-fixed-search``), simplified to
+#: The inference config the 21M Nori 1.5 weights shipped with (synthefy-nori 0.22 to 0.25):
+#: the fixed four-member set selected on the 21M v8.5.2 204k checkpoint (nori-monorepo PR 432, ``204k-fixed-search``), simplified to
 #: run on the native pipeline. The simplification is
 #: not prediction-identical to the searched set: every member uses legacy categorical
 #: detection and native seeds (no SeedSource), and member 4 drops its Latin permutation for
@@ -46,8 +47,9 @@ DEFAULT_INFERENCE_CONFIG = "default_inference.json"
 #: from the search.
 MODEL_V3_INFERENCE_CONFIG = "model_v3_inference.json"
 
-#: The inference config of the 62M model (nori-62m-v11.8.4) and of every other checkpoint
-#: whose two-phase encoder uses the within-row QASS gate. Selected for those checkpoints by an
+#: The inference config ``nori-1-5`` defaults to since its weights became the 62M model
+#: (nori-62m-v11.8.4, tier 3, step 299000, slow EMA), and the default for every other
+#: checkpoint whose two-phase encoder uses the within-row QASS gate. Selected for those checkpoints by an
 #: inference-config search on fold 0 of TabArena, OpenML-CTR23 and TALENT, and confirmed on
 #: full TabArena (synthefy-nori-internal PRs 1321, 1331 and 1382). Four members: (1) ordinal
 #: categories, at most 500 features, 10 polynomial interactions, shuffled columns, an adaptive
@@ -69,7 +71,7 @@ DEFAULT_MODEL_CONFIG = "model_base.json"
 #: (:func:`get_architecture_default_inference_config_name`). Keyed by name, so a new
 #: checkpoint never inherits a config that was tuned for a different one.
 INFERENCE_CONFIG_BY_MODEL_NAME = {
-    "nori-1-5": MODEL_V3_INFERENCE_CONFIG,
+    "nori-1-5": MODEL_V4_INFERENCE_CONFIG,
 }
 
 
