@@ -28,7 +28,11 @@ from synthefy_nori.inference.memory_policy import (
 )
 from synthefy_nori.model.layer import RMSNorm
 from synthefy_nori.utils.loading import load_model
-from synthefy_nori.configs import DEFAULT_INFERENCE_CONFIG, config_path, get_inference_config_digest
+from synthefy_nori.configs import (
+    config_path,
+    get_architecture_default_inference_config_name,
+    get_inference_config_digest,
+)
 import copy
 import contextlib
 import importlib.util
@@ -102,7 +106,9 @@ def get_default_inference_config_members(model, expected_inference_config: list 
        caller's model name implies a config (``expected_inference_config``), the two must
        match exactly, or this raises.
     2. ``expected_inference_config``: the bundled config the caller's model name maps to.
-    3. ``DEFAULT_INFERENCE_CONFIG``.
+    3. The architecture's default (``get_architecture_default_inference_config_name``):
+       ``MODEL_V4_INFERENCE_CONFIG`` for a checkpoint with the within-row QASS gate, else
+       ``DEFAULT_INFERENCE_CONFIG``.
 
     Raises:
         ValueError: the checkpoint stores a config that differs from the expected one.
@@ -112,7 +118,7 @@ def get_default_inference_config_members(model, expected_inference_config: list 
     if stored is None:
         if expected_members is not None:
             return expected_members
-        return read_inference_config(config_path(DEFAULT_INFERENCE_CONFIG))
+        return read_inference_config(config_path(get_architecture_default_inference_config_name(model)))
     stored_members = read_inference_config(stored["members"])
     if expected_members is not None:
         stored_digest = get_inference_config_digest(stored_members)
@@ -170,7 +176,9 @@ class NoriPredictor:
             categorical_features_indices: Index numbers of categorical features, currently not in use
             inference_config: a member list or a config file path; it always wins. ``None``
                 uses the config stored in the checkpoint, else ``expected_inference_config``,
-                else ``DEFAULT_INFERENCE_CONFIG`` (see ``get_default_inference_config_members``).
+                else the architecture's default: ``MODEL_V4_INFERENCE_CONFIG`` for a checkpoint
+                with the within-row QASS gate, ``DEFAULT_INFERENCE_CONFIG`` otherwise (see
+                ``get_default_inference_config_members``).
             inference_with_DDP: If using DDP to inference,
             seed: Random seed
             model: Pre-loaded model instance (skips load_model when provided)

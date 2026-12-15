@@ -241,8 +241,9 @@ class NoriRegressor(RegressorMixin, BaseEstimator):
                 uses the config stored in the checkpoint (the released ``nori-1-5`` file
                 carries its 4-member ``MODEL_V3_INFERENCE_CONFIG``), checked against the
                 one ``model`` maps to in ``INFERENCE_CONFIG_BY_MODEL_NAME``. A checkpoint
-                that stores none uses the config ``model`` maps to, else the 8-member
-                ``DEFAULT_INFERENCE_CONFIG``.
+                that stores none uses the config ``model`` maps to, else its architecture's
+                default: the 4-member ``MODEL_V4_INFERENCE_CONFIG`` for a checkpoint with the
+                within-row QASS gate, the 8-member ``DEFAULT_INFERENCE_CONFIG`` otherwise.
             token: Hugging Face token (higher rate limits / private repos);
                 never required for the public checkpoint.
             augmentations: preprocessing ensemble members, e.g. ``("yj",)`` for

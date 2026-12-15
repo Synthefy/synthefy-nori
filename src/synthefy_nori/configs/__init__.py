@@ -6,12 +6,17 @@ Two phases, and their artifacts are not interchangeable:
     The inference preprocessing ensemble (8 members) for every model not listed in
     :data:`INFERENCE_CONFIG_BY_MODEL_NAME`, including the released ``nori-6m`` /
     ``nori-30m`` / ``nori-100m`` weights and a checkpoint loaded by file path alone that
-    carries no config of its own.
+    carries no config of its own, unless its architecture selects
+    ``model_v4_inference.json`` (:func:`get_architecture_default_inference_config_name`).
 ``model_v3_inference.json``
     The 4-member ensemble that ``nori-1-5`` uses when the caller passes no config.
     Bound to that model by name in :data:`INFERENCE_CONFIG_BY_MODEL_NAME`, and also
     stored inside the released ``nori-1-5`` checkpoint (``ci/convert_checkpoint.py
     --inference-config``), which is checked against this binding at load time.
+``model_v4_inference.json``
+    The 4-member ensemble of the 62M model (nori-62m-v11.8.4), and the default for every
+    checkpoint whose two-phase encoder uses the within-row QASS gate when neither the
+    checkpoint nor its name selects a config.
 ``model_base.json``
     The training/architecture config — encoders, embedding sizes, RBF kernels.
     Consumed by ``training/cli.py``; not an inference config.
@@ -41,12 +46,28 @@ DEFAULT_INFERENCE_CONFIG = "default_inference.json"
 #: from the search.
 MODEL_V3_INFERENCE_CONFIG = "model_v3_inference.json"
 
+#: The inference config of the 62M model (nori-62m-v11.8.4) and of every other checkpoint
+#: whose two-phase encoder uses the within-row QASS gate. Selected for those checkpoints by an
+#: inference-config search on fold 0 of TabArena, OpenML-CTR23 and TALENT, and confirmed on
+#: full TabArena (synthefy-nori-internal PRs 1321, 1331 and 1382). Four members: (1) ordinal
+#: categories, at most 500 features, 10 polynomial interactions, shuffled columns, an adaptive
+#: rebalance, a fingerprint column, and above 256 columns an SVD to at most 512 components
+#: fitted on the context rows alone; (2) one-hot categories; (3) ordinal categories and 50
+#: polynomial interactions; (4) ordinal categories and a kdi_norm rebalance. On the 62M
+#: v11.8.4 tier-2 checkpoint (step 275000) it beats MODEL_V3_INFERENCE_CONFIG on TabArena
+#: regression, Elo 2242 against 2200.
+MODEL_V4_INFERENCE_CONFIG = "model_v4_inference.json"
+
+#: The two-phase attention policy's ``qass_mode`` that marks a checkpoint with the within-row QASS gate.
+QASS_WITHIN_ROW_GATE_MODE = "within_row_gate"
+
 #: The bundled training/architecture config — a different phase, not an inference config.
 DEFAULT_MODEL_CONFIG = "model_base.json"
 
 #: Released model name -> the bundled inference config it uses when the caller passes none.
-#: A model not listed here uses DEFAULT_INFERENCE_CONFIG. Keyed by name, not architecture, so a
-#: new checkpoint never inherits a config that was tuned for a different one.
+#: A model not listed here uses its architecture's default
+#: (:func:`get_architecture_default_inference_config_name`). Keyed by name, so a new
+#: checkpoint never inherits a config that was tuned for a different one.
 INFERENCE_CONFIG_BY_MODEL_NAME = {
     "nori-1-5": MODEL_V3_INFERENCE_CONFIG,
 }
@@ -64,6 +85,20 @@ def get_default_inference_config_name(model_name: str | None) -> str:
         :data:`DEFAULT_INFERENCE_CONFIG` for any model not listed there (including ``None``).
     """
     return INFERENCE_CONFIG_BY_MODEL_NAME.get(model_name, DEFAULT_INFERENCE_CONFIG)
+
+
+def get_architecture_default_inference_config_name(model) -> str:
+    """Return the bundled inference-config filename for a checkpoint that nothing else selects one for.
+
+    A checkpoint whose two-phase encoder uses the within-row QASS gate
+    (``two_phase_config["attention_policy"]["qass_mode"] == "within_row_gate"``) gets
+    :data:`MODEL_V4_INFERENCE_CONFIG`; every other checkpoint gets :data:`DEFAULT_INFERENCE_CONFIG`.
+    """
+    two_phase_config = getattr(model, "two_phase_config", None) or {}
+    attention_policy = two_phase_config.get("attention_policy") or {}
+    if attention_policy.get("qass_mode") == QASS_WITHIN_ROW_GATE_MODE:
+        return MODEL_V4_INFERENCE_CONFIG
+    return DEFAULT_INFERENCE_CONFIG
 
 
 def get_inference_config_digest(members: list) -> str:
@@ -89,7 +124,10 @@ __all__ = [
     "DEFAULT_MODEL_CONFIG",
     "INFERENCE_CONFIG_BY_MODEL_NAME",
     "MODEL_V3_INFERENCE_CONFIG",
+    "MODEL_V4_INFERENCE_CONFIG",
+    "QASS_WITHIN_ROW_GATE_MODE",
     "config_path",
+    "get_architecture_default_inference_config_name",
     "get_default_inference_config_name",
     "get_inference_config_digest",
 ]

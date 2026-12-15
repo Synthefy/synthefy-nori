@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 
+from synthefy_nori.configs import MODEL_V4_INFERENCE_CONFIG
 from synthefy_nori.inference.predictor import NoriPredictor
 from synthefy_nori.inference.preprocess import HighDimFeatureSelector
 
@@ -75,7 +76,9 @@ def test_disabled_flag_is_byte_identical_to_previous_behaviour():
 
 
 def test_shipped_configs_enable_transductive_fit():
-    """Every shipped inference config that carries the selector turns the transductive fit on."""
+    """Every shipped inference config that carries the selector turns the transductive fit on, except
+    model_v4_inference.json, which fits it on the context alone so its predictions never read the
+    query rows (TabArena requires that)."""
     import json
     from pathlib import Path
 
@@ -86,6 +89,7 @@ def test_shipped_configs_enable_transductive_fit():
         members = data if isinstance(data, list) else [data]
         for m in members:
             if isinstance(m, dict) and "HighDimFeatureSelector" in m:
-                assert m["HighDimFeatureSelector"].get("fit_on_test") is True, f"{path.name} lacks fit_on_test"
+                expected = path.name != MODEL_V4_INFERENCE_CONFIG
+                assert m["HighDimFeatureSelector"].get("fit_on_test") is expected, f"{path.name}: fit_on_test"
                 checked += 1
     assert checked >= 8  # at least the 8 default ensemble members

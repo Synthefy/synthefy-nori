@@ -83,7 +83,7 @@ code also maps released names to configs in `INFERENCE_CONFIG_BY_MODEL_NAME`
 | file stores a config, `model=` a released name | the stored one; it must match the name's entry, else `ValueError` |
 | file stores a config, no `model=` (path only) | the stored one |
 | file stores none, `model=` given | the name's entry (`DEFAULT_INFERENCE_CONFIG` if unlisted) |
-| file stores none, no `model=` | `DEFAULT_INFERENCE_CONFIG` |
+| file stores none, no `model=` | the architecture's default: `MODEL_V4_INFERENCE_CONFIG` for a checkpoint with the within-row QASS gate, else `DEFAULT_INFERENCE_CONFIG` |
 
 The released `nori-6m`, `nori-30m` and `nori-100m` files store no config and
 keep the 8-member `DEFAULT_INFERENCE_CONFIG`. `ci/convert_checkpoint.py
