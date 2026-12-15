@@ -73,7 +73,7 @@ execution only; they do not select different weights.
 ## Default inference config per model
 
 A release checkpoint can store the inference config it was evaluated with; the
-released `nori-1-5` file stores its 4-member `MODEL_V3_INFERENCE_CONFIG`. The
+released `nori-1-5` file stores its 4-member `MODEL_V4_INFERENCE_CONFIG`. The
 code also maps released names to configs in `INFERENCE_CONFIG_BY_MODEL_NAME`
 (`synthefy_nori.configs`), and checks a stored config against it.
 

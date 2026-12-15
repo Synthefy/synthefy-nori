@@ -239,7 +239,7 @@ class NoriRegressor(RegressorMixin, BaseEstimator):
                 device actually selected.
             inference_config: path to an inference-config JSON; it always wins. ``None``
                 uses the config stored in the checkpoint (the released ``nori-1-5`` file
-                carries its 4-member ``MODEL_V3_INFERENCE_CONFIG``), checked against the
+                carries its 4-member ``MODEL_V4_INFERENCE_CONFIG``), checked against the
                 one ``model`` maps to in ``INFERENCE_CONFIG_BY_MODEL_NAME``. A checkpoint
                 that stores none uses the config ``model`` maps to, else its architecture's
                 default: the 4-member ``MODEL_V4_INFERENCE_CONFIG`` for a checkpoint with the

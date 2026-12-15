@@ -112,7 +112,7 @@ def test_pre_v3_default_config_is_unchanged():
 
 
 def test_default_config_is_chosen_by_model_name():
-    assert get_default_inference_config_name("nori-1-5") == MODEL_V3_INFERENCE_CONFIG
+    assert get_default_inference_config_name("nori-1-5") == MODEL_V4_INFERENCE_CONFIG
     for model_name in ("nori-6m", "nori-30m", "nori-100m", "org/custom-repo", None):
         assert get_default_inference_config_name(model_name) == DEFAULT_INFERENCE_CONFIG
 
@@ -134,11 +134,11 @@ def _get_identity_model_storing_config(filename: str | None) -> torch.nn.Module:
 @pytest.mark.parametrize(
     ("model", "model_path", "inference_config", "expected_inference_config"),
     [
-        ("nori-1-5", None, None, config_path(MODEL_V3_INFERENCE_CONFIG)),
+        ("nori-1-5", None, None, config_path(MODEL_V4_INFERENCE_CONFIG)),
         ("nori-30m", None, None, config_path(DEFAULT_INFERENCE_CONFIG)),
         (None, "local.pt", None, None),
-        ("nori-1-5", "local.pt", None, config_path(MODEL_V3_INFERENCE_CONFIG)),
-        ("nori-1-5", None, "caller.json", config_path(MODEL_V3_INFERENCE_CONFIG)),
+        ("nori-1-5", "local.pt", None, config_path(MODEL_V4_INFERENCE_CONFIG)),
+        ("nori-1-5", None, "caller.json", config_path(MODEL_V4_INFERENCE_CONFIG)),
         ("Synthefy/Nori-1-5", None, None, None),
     ],
 )
@@ -212,7 +212,7 @@ def test_eval_wrapper_without_a_config_uses_the_config_stored_in_the_checkpoint(
     """The evaluation harness loads by path, so it relies on the stored config, as NoriRegressor does."""
     from synthefy_nori.utils import loading
 
-    model = _get_identity_model_storing_config(MODEL_V3_INFERENCE_CONFIG)
+    model = _get_identity_model_storing_config(MODEL_V4_INFERENCE_CONFIG)
     monkeypatch.setattr(loading, "load_model", lambda *args, **kwargs: model)
     wrapper = NoriWrapper("nori-1-5", "unused.pt", device="cpu")
 
