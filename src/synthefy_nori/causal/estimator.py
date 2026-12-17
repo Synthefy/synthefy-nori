@@ -30,6 +30,15 @@ edge and ranks below every scored pair. ``pair_coverage_`` counts the subsets be
   slot; the edge probabilities are averaged over the passes. It costs ``n_targets`` forward passes and,
   unlike subgraph voting, every pass sees every column. ``targets_`` lists the columns used.
 
+Focused re-scoring (``mode="ensemble"`` with ``focused=True``) is for wide tables, where the full-table passes
+add spurious shortcut edges (``a -> c`` when the truth is ``a -> b -> c``). On a table with at least
+``focused_min_nodes`` nodes, every node ``j`` also gets one target-aware pass over a ``focused_window``-column
+table: ``j`` (in the target slot) and the ``focused_window - 1`` columns with the highest ensemble probability
+with ``j`` in either direction, so that its likely causes, effects and mediators are read together at a width
+the model was trained on. ``P(i -> j)`` from the passes of ``j`` and ``i`` are averaged into a focused estimate,
+which is blended with the ensemble (``focused_blend`` is the focused weight). The passes are independent and run
+batched. Smaller tables keep the plain ensemble output.
+
 Rows above the model's ``max_rows`` (2048) are evenly subsampled inside the network.
 """
 
@@ -39,11 +48,13 @@ import numpy as np
 from sklearn.base import BaseEstimator
 from sklearn.utils.validation import check_is_fitted
 
-from synthefy_nori.causal.registry import get_checkpoint_path_and_threshold
+from synthefy_nori.causal.registry import NORI_CAUSAL_MODELS, get_checkpoint_path_and_threshold
 
 _NETWORK_CACHE: dict = {}
 # Logit of a pair that no voting subset contained: probability ~2e-9, below every scored pair.
 UNCOVERED_LOGIT = -20.0
+# Focused re-scoring: rows per window at which one forward call takes the full focused_batch_size windows.
+FOCUSED_ROWS_PER_WINDOW = 1024
 
 
 def _get_cached_network(path, device):
@@ -68,6 +79,45 @@ def get_decoded_graph(probabilities: np.ndarray, threshold: float) -> np.ndarray
     return graph.astype(np.uint8)
 
 
+def get_focused_edge_probabilities(network, table, probabilities, window, batch_size, device):
+    """Focused estimate of every edge probability: one target-aware pass per node over that node and its
+    ``window - 1`` strongest partners under ``probabilities``; ``P(i -> j)`` averaged over the passes of ``i`` and
+    ``j`` (pairs no window covers keep ``probabilities``).
+
+    The passes run at most ``batch_size`` at a time, fewer on long tables so that one call holds no more rows than
+    ``batch_size`` windows of ``FOCUSED_ROWS_PER_WINDOW`` rows (memory stays bounded as the table grows). A node whose
+    column has a missing or non-finite value gets no focused pass (a non-finite target would turn the whole pass
+    into NaN); its pairs keep the focused estimates from the other side or else ``probabilities``."""
+    import torch
+
+    n_nodes = table.shape[1]
+    window = min(window, n_nodes)
+    rows = min(len(table), int(getattr(network, "max_rows", len(table))))
+    per_call = max(1, min(int(batch_size), int(batch_size) * FOCUSED_ROWS_PER_WINDOW // max(rows, 1)))
+    strength = np.maximum(probabilities, probabilities.T)
+    np.fill_diagonal(strength, -1.0)
+    partners = [np.argsort(-strength[node], kind="stable")[: window - 1] for node in range(n_nodes)]
+    columns = torch.as_tensor(np.ascontiguousarray(table, dtype=np.float32), device=device)
+    estimate_sum, estimate_count = np.zeros((n_nodes, n_nodes)), np.zeros((n_nodes, n_nodes))
+    scorable = [node for node in range(n_nodes) if np.isfinite(table[:, node]).all()]
+    for start in range(0, len(scorable), per_call):
+        nodes = scorable[start : start + per_call]
+        features = torch.stack([columns[:, torch.as_tensor(partners[node], device=device)] for node in nodes])
+        targets = torch.stack([columns[:, node] for node in nodes])
+        with torch.no_grad():
+            logits = network.get_batched_edge_logits(features, targets).double().cpu().numpy()
+        window_probabilities = 1.0 / (1.0 + np.exp(-np.clip(logits, -80, 80)))
+        for row, node in enumerate(nodes):
+            others = partners[node]
+            estimate_sum[others, node] += window_probabilities[row, : window - 1, window - 1]  # others -> node
+            estimate_sum[node, others] += window_probabilities[row, window - 1, : window - 1]  # node -> others
+            estimate_count[others, node] += 1
+            estimate_count[node, others] += 1
+    focused = np.where(estimate_count > 0, estimate_sum / np.maximum(estimate_count, 1), probabilities)
+    np.fill_diagonal(focused, 0.0)
+    return focused
+
+
 class NoriCausal(BaseEstimator):
     """Estimate the causal graph over the columns of a table (plus an optional target).
 
@@ -88,10 +138,20 @@ class NoriCausal(BaseEstimator):
         this many subsets with ``y``.
     n_targets : int, default=10
         ``"ensemble"``: number of distinct target columns (capped at the number of nodes).
+    focused : bool, default=False
+        ``"ensemble"`` only: re-score tables with at least ``focused_min_nodes`` nodes with focused passes
+        (see the module docstring).
+    focused_min_nodes, focused_window, focused_blend : int, int, float, default=50, 30, 0.5
+        Focused re-scoring: the smallest table it applies to, the columns per focused pass (the node itself
+        included) and the weight of the focused estimate in the blend with the ensemble.
+    focused_batch_size : int, default=16
+        Focused passes per forward call.
     threshold : None, float or "calibrated", default=None
         Edge-probability cutoff for ``graph_``. ``None`` skips decoding: only ``logits_`` /
         ``adjacency_`` are set (``graph_`` is ``None``). "calibrated" uses the registry value, which was
         calibrated on synthetic graphs in null-target mode, so it does not match the target-aware modes.
+        When focused re-scoring applies, "calibrated" uses the registry's ``focused_threshold`` instead, chosen
+        for the blended scores on synthetic 50-100 node graphs; a model without one needs a float threshold.
     device : str, default="auto"
     random_state : int, default=0
 
@@ -104,9 +164,12 @@ class NoriCausal(BaseEstimator):
         The procedure actually run: "target", "target_subgraph", "subgraph", "null" or "ensemble".
     targets_ : list[int] or None
         ``"ensemble"``: the node indices that took the target slot, in pass order; otherwise ``None``.
+    focused_ : bool
+        Whether focused re-scoring was applied (``focused=True`` and at least ``focused_min_nodes`` nodes).
     logits_, adjacency_ : np.ndarray, shape (T, T)
         Edge logits / probabilities, ``[i, j]`` for ``i -> j``; zero diagonal. In ``"ensemble"`` mode
-        ``adjacency_`` is the mean probability over the passes and ``logits_`` the mean logit.
+        ``adjacency_`` is the mean probability over the passes and ``logits_`` the mean logit; with focused
+        re-scoring ``adjacency_`` is the blended probability and ``logits_`` its logit.
     pair_coverage_ : np.ndarray, shape (T, T)
         Number of forward passes behind each pair (1 everywhere for the one-pass modes, ``len(targets_)``
         for ``"ensemble"``; 0 = never compared, scored ``UNCOVERED_LOGIT``).
@@ -128,6 +191,11 @@ class NoriCausal(BaseEstimator):
         window=30,
         min_target_coverage=3,
         n_targets=10,
+        focused=False,
+        focused_min_nodes=50,
+        focused_window=30,
+        focused_blend=0.5,
+        focused_batch_size=16,
         threshold=None,
         device="auto",
         random_state=0,
@@ -140,6 +208,11 @@ class NoriCausal(BaseEstimator):
         self.window = window
         self.min_target_coverage = min_target_coverage
         self.n_targets = n_targets
+        self.focused = focused
+        self.focused_min_nodes = focused_min_nodes
+        self.focused_window = focused_window
+        self.focused_blend = focused_blend
+        self.focused_batch_size = focused_batch_size
         self.threshold = threshold
         self.device = device
         self.random_state = random_state
@@ -154,6 +227,10 @@ class NoriCausal(BaseEstimator):
             raise ValueError(f"n_targets must be at least 1, got {self.n_targets!r}")
         if self.mode == "target" and y is None:
             raise ValueError("mode='target' needs y")
+        if self.focused and self.mode != "ensemble":
+            raise ValueError(f"focused=True needs mode='ensemble', got mode={self.mode!r}")
+        if self.focused and (int(self.focused_window) < 2 or not 0.0 <= float(self.focused_blend) <= 1.0):
+            raise ValueError("focused_window must be at least 2 and focused_blend in [0, 1]")
         if feature_names is None and hasattr(X, "columns"):
             feature_names = [str(c) for c in X.columns]
         X = np.asarray(X, np.float32)
@@ -168,6 +245,7 @@ class NoriCausal(BaseEstimator):
 
         device = ("cuda" if torch.cuda.is_available() else "cpu") if self.device == "auto" else self.device
         path, calibrated_threshold = get_checkpoint_path_and_threshold(self.model, self.checkpoint)
+        focused_threshold = NORI_CAUSAL_MODELS.get(self.model, {}).get("focused_threshold")
         network, self.checkpoint_meta_ = _get_cached_network(path, device)
         rng = np.random.default_rng(self.random_state)
 
@@ -196,7 +274,7 @@ class NoriCausal(BaseEstimator):
                 mode = "subgraph"
             else:
                 mode = "target" if X.shape[1] <= int(self.target_max_features) else "target_subgraph"
-        self.mode_, self.targets_ = mode, None
+        self.mode_, self.targets_, self.focused_ = mode, None, False
         if mode in ("null", "target"):
             logits = _get_pass_logits(table, mode == "null")
             self.pair_coverage_ = np.ones((n_nodes, n_nodes), np.int64)
@@ -235,6 +313,15 @@ class NoriCausal(BaseEstimator):
             self.pair_coverage_ = pair_count
         if mode == "ensemble":  # average probabilities (not logits) over the passes
             logits, probabilities = pass_logits.mean(axis=0), mean_probabilities
+            if self.focused and n_nodes >= int(self.focused_min_nodes):
+                focused_probabilities = get_focused_edge_probabilities(
+                    network, table, probabilities, int(self.focused_window), int(self.focused_batch_size), device
+                )
+                blend = float(self.focused_blend)
+                probabilities = (1.0 - blend) * probabilities + blend * focused_probabilities
+                clipped = np.clip(probabilities, 1e-12, 1.0 - 1e-12)
+                logits = np.log(clipped / (1.0 - clipped))
+                self.focused_ = True
         else:
             logits = np.asarray(logits, np.float64)
             probabilities = 1.0 / (1.0 + np.exp(-np.clip(logits, -80, 80)))
@@ -247,7 +334,12 @@ class NoriCausal(BaseEstimator):
         if self.threshold is None:
             self.threshold_, self.graph_, self.edges_ = None, None, []
             return self
-        threshold = calibrated_threshold if self.threshold == "calibrated" else float(self.threshold)
+        if self.threshold == "calibrated":
+            threshold = focused_threshold if self.focused_ else calibrated_threshold
+            if threshold is None and self.focused_:
+                raise ValueError(f"no calibrated focused threshold for model {self.model!r}; pass a float threshold")
+        else:
+            threshold = float(self.threshold)
         if threshold is None:
             raise ValueError(
                 "threshold='calibrated' needs a registry model; pass a float threshold for a custom checkpoint"
