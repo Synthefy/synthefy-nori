@@ -255,6 +255,39 @@ class NoriCausalNetwork(nn.Module):
             z[:, -1, :] = self.null_token
         return self.head(self.hyp(z))
 
+    def get_batched_edge_logits(self, X: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        """``forward`` for a batch of same-shape tables: (B, N, C) features and (B, N) targets -> (B, C+1, C+1).
+
+        The same weights and computation as ``forward`` (target-aware, no null target), applied to each table
+        independently; only the batch dimension is new. Used by ``NoriCausal(focused=True)`` to read all of a
+        graph's focused windows in a few calls."""
+        batch, n_rows, n_cols = X.shape
+        if n_rows > self.max_rows:
+            idx = torch.linspace(0, n_rows - 1, self.max_rows, device=X.device).long()
+            X, y, n_rows = X[:, idx], y[:, idx], self.max_rows
+        cells = torch.cat([X, X[:, :1]], 1).repeat_interleave(FEATURES_PER_GROUP, dim=2)
+        targets = torch.cat([y, torch.zeros(batch, 1, dtype=y.dtype, device=y.device)], 1)
+        z = self.enc.backbone(cells, targets, eval_pos=n_rows)[:, :n_rows]  # (B, N, T, E) cell tokens
+        hyp = self.hyp
+        if z.shape[1] > hyp.max_rows:
+            z = z[:, torch.linspace(0, z.shape[1] - 1, hyp.max_rows, device=z.device).long()]
+        z = hyp.inp(z)
+        _, n, t, d = z.shape
+        for block in hyp.blocks:  # STBlock with the batch folded into the attention batch axis
+            z = block.row(z.transpose(1, 2).reshape(batch * t, n, d)).reshape(batch, t, n, d).transpose(1, 2)
+            z = z + block.mlp(block.norm(z))
+            z = block.feat(z.reshape(batch * n, t, d)).reshape(batch, n, t, d)
+        nodes = hyp.pool.proj(torch.cat([z.mean(1), z.std(1, unbiased=False)], dim=-1))  # (B, T, d)
+        for block in hyp.pooled_blocks:
+            nodes = block(nodes)
+        nodes = hyp.out_norm(nodes)
+        head = self.head
+        return (
+            head.A(nodes) @ head.B(nodes).transpose(1, 2) / math.sqrt(head.r)
+            + head.src(nodes)
+            + head.dst(nodes).transpose(1, 2)
+        )
+
     @classmethod
     def from_checkpoint(cls, path, device="cpu"):
         """Rebuild from a training checkpoint; every parameter the forward pass reads must be present."""

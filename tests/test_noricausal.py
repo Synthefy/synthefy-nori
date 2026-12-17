@@ -128,6 +128,8 @@ def test_defaults_are_unchanged_by_the_opt_in_model_and_mode():
 
     params = NoriCausal().get_params()
     assert params["model"] == "noricausal-31m" and params["mode"] == "auto"
+    assert params["focused"] is False  # focused re-scoring is opt-in
+    assert "focused_threshold" not in NORI_CAUSAL_MODELS["noricausal-31m"]
     assert NORI_CAUSAL_MODELS["noricausal-31m"]["filename"] == "noricausal_31m.pt"
     interp = NoriInterpreter(causal=True).get_params()
     assert interp["causal_model"] == "noricausal-31m" and interp["causal_mode"] == "auto"
@@ -309,3 +311,119 @@ def test_ensemble_maps_each_pass_back_and_averages_probabilities(monkeypatch, ti
     assert again.targets_ == causal.targets_  # random_state fixes the targets
     with pytest.raises(ValueError, match="n_targets"):
         NoriCausal(checkpoint=tiny_checkpoint, model="custom", mode="ensemble", n_targets=0, device="cpu").fit(X)
+
+
+def _wide_table(n_rows=160, n_cols=8, seed=0):
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(n_rows, n_cols)).astype(np.float32)
+    for j in range(1, n_cols):
+        X[:, j] += 0.8 * X[:, j - 1]
+    return X
+
+
+def test_batched_edge_logits_match_the_one_table_forward(tiny_checkpoint):
+    net, _ = NoriCausalNetwork.from_checkpoint(tiny_checkpoint)
+    rng = np.random.default_rng(1)
+    for n_rows in (60, 300):  # 300 > max_rows (128): the rows are subsampled the same way
+        X = torch.as_tensor(rng.normal(size=(3, n_rows, 5)), dtype=torch.float32)
+        y = torch.as_tensor(rng.normal(size=(3, n_rows)), dtype=torch.float32)
+        with torch.no_grad():
+            batched = net.get_batched_edge_logits(X, y)
+            one_by_one = torch.stack([net(X[b], y[b]) for b in range(3)])
+        assert batched.shape == (3, 6, 6)
+        assert torch.allclose(batched, one_by_one, atol=1e-5)
+
+
+def test_focused_below_min_nodes_is_the_plain_ensemble(tiny_checkpoint):
+    X = _wide_table()
+    kw = dict(checkpoint=tiny_checkpoint, model="custom", mode="ensemble", n_targets=4, device="cpu")
+    plain = NoriCausal(**kw).fit(X)
+    focused = NoriCausal(**kw, focused=True, focused_min_nodes=50).fit(X)  # 8 nodes < 50
+    assert not focused.focused_ and np.array_equal(focused.adjacency_, plain.adjacency_)
+
+
+def test_focused_rescoring_blends_per_node_window_passes(tiny_checkpoint):
+    X = _wide_table()
+    d, window = X.shape[1], 4
+    kw = dict(checkpoint=tiny_checkpoint, model="custom", mode="ensemble", n_targets=4, device="cpu", threshold=0.5)
+    plain = NoriCausal(**kw).fit(X)
+    focused = NoriCausal(**kw, focused=True, focused_min_nodes=d, focused_window=window, focused_batch_size=3).fit(X)
+    assert focused.focused_ and focused.targets_ == plain.targets_
+    # the same computation by hand: each node's window from the ensemble, one unbatched pass per node
+    net, _ = NoriCausalNetwork.from_checkpoint(tiny_checkpoint)
+    S = plain.adjacency_
+    strength = np.maximum(S, S.T)
+    np.fill_diagonal(strength, -1.0)
+    total, count = np.zeros((d, d)), np.zeros((d, d))
+    for j in range(d):
+        others = np.argsort(-strength[j], kind="stable")[: window - 1]
+        with torch.no_grad():
+            logits = net(torch.as_tensor(X[:, others]), torch.as_tensor(X[:, j])).double().numpy()
+        P = 1.0 / (1.0 + np.exp(-logits))
+        total[others, j] += P[: window - 1, window - 1]
+        total[j, others] += P[window - 1, : window - 1]
+        count[others, j] += 1
+        count[j, others] += 1
+    expected = 0.5 * S + 0.5 * np.where(count > 0, total / np.maximum(count, 1), S)
+    np.fill_diagonal(expected, 0.0)
+    assert np.allclose(focused.adjacency_, expected, atol=1e-5)
+    assert np.array_equal(focused.graph_, get_decoded_graph(focused.adjacency_, 0.5))
+
+
+def test_focused_needs_ensemble_and_a_calibrated_focused_threshold(tiny_checkpoint):
+    from synthefy_nori.causal.registry import NORI_CAUSAL_MODELS
+
+    X = _wide_table()
+    with pytest.raises(ValueError, match="focused=True needs mode='ensemble'"):
+        NoriCausal(checkpoint=tiny_checkpoint, model="custom", mode="subgraph", focused=True, device="cpu").fit(X)
+    with pytest.raises(ValueError, match="focused_window"):
+        NoriCausal(checkpoint=tiny_checkpoint, model="custom", mode="ensemble", focused=True, focused_window=1).fit(X)
+    # the 600k model has no calibrated focused threshold: "calibrated" must not silently use another cutoff
+    assert "focused_threshold" not in NORI_CAUSAL_MODELS["noricausal-31m"]
+    with pytest.raises(ValueError, match="no calibrated focused threshold"):
+        NoriCausal(
+            checkpoint=tiny_checkpoint,
+            model="noricausal-31m",
+            mode="ensemble",
+            n_targets=2,
+            focused=True,
+            focused_min_nodes=4,
+            focused_window=4,
+            threshold="calibrated",
+            device="cpu",
+        ).fit(X)
+    assert NORI_CAUSAL_MODELS["noricausal-31m-v1-1"]["focused_threshold"] == 0.81
+
+
+def test_focused_skips_columns_with_missing_values_instead_of_spreading_nan(tiny_checkpoint):
+    X = _wide_table()
+    X[3, 5] = np.nan
+    kw = dict(checkpoint=tiny_checkpoint, model="custom", mode="ensemble", n_targets=2, random_state=1, device="cpu")
+    plain = NoriCausal(**kw).fit(X)
+    focused = NoriCausal(**kw, focused=True, focused_min_nodes=8, focused_window=4).fit(X)
+    assert focused.focused_
+    assert np.isfinite(focused.adjacency_[np.isfinite(plain.adjacency_)]).all()
+
+
+def test_focused_passes_per_call_shrink_on_long_tables(monkeypatch, tiny_checkpoint):
+    import synthefy_nori.causal.estimator as est
+
+    calls = []
+    net, _ = NoriCausalNetwork.from_checkpoint(tiny_checkpoint)
+    original = net.get_batched_edge_logits
+    net.get_batched_edge_logits = lambda X, y: calls.append(X.shape[0]) or original(X, y)
+    monkeypatch.setattr(est, "_get_cached_network", lambda path, device: (net, {}))
+    monkeypatch.setattr(est, "FOCUSED_ROWS_PER_WINDOW", 32)  # tiny net: max_rows 128 -> 16 * 32 // 128 = 4 per call
+    X = _wide_table(n_rows=400)
+    NoriCausal(
+        checkpoint=tiny_checkpoint,
+        model="custom",
+        mode="ensemble",
+        n_targets=2,
+        focused=True,
+        focused_min_nodes=8,
+        focused_window=4,
+        focused_batch_size=16,
+        device="cpu",
+    ).fit(X)
+    assert calls and max(calls) == 4 and sum(calls) == X.shape[1]

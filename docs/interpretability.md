@@ -110,6 +110,18 @@ causal = NoriCausal(model="noricausal-31m-v1-1", mode="ensemble", n_targets=10, 
 causal.graph_                     # 0/1 directed graph at the model's calibrated threshold
 ```
 
+On wide tables (50+ columns) the full-table passes add spurious shortcut edges (`a -> c` when the truth is
+`a -> b -> c`). `focused=True` re-scores such tables: every column also gets one target-aware pass over a
+30-column table of itself and the 29 columns most strongly linked to it, so its likely causes, effects and
+mediators are read together at a width the model was trained on. The focused and full-table probabilities are
+averaged and decided at the model's calibrated focused threshold. The extra passes run batched, about 2-3x the
+ensemble's time on a 50-100 column table; tables under 50 columns are unchanged:
+
+```python
+causal = NoriCausal(model="noricausal-31m-v1-1", mode="ensemble", focused=True, threshold="calibrated").fit(X)
+causal.focused_                   # True when the table was re-scored
+```
+
 The defaults are unchanged: `NoriCausal()` and `NoriInterpreter(causal=True)` use the original `noricausal-31m`
 model, which reads feature-target relations on small real tables better than v1.1 does.
 

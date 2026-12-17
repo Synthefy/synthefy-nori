@@ -27,6 +27,9 @@ NORI_CAUSAL_MODELS = {
         "filename": "noricausal_31m_v1_1.pt",
         # global threshold of the checkpoint's synthetic calibrator (null-target fit), as edge probability
         "threshold": 0.8642133628872198,
+        # NoriCausal(mode="ensemble", focused=True): cutoff for the blended scores of tables with
+        # focused_min_nodes+ nodes, chosen on 200 synthetic 50-100 node graphs from the training generator
+        "focused_threshold": 0.81,
         "description": "31M NoriCausal v1.1: the same network trained to 1.2M steps. Opt-in, for whole-graph "
         "structure discovery with mode='ensemble'; the default noricausal-31m stays the interpreter's model",
     },
