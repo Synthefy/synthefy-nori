@@ -24,7 +24,7 @@ from synthefy_nori.api import (
 from synthefy_nori.embedding import NoriEmbedding
 from synthefy_nori.pricing import billable_price
 
-__version__ = "0.26.0"
+__version__ = "0.27.0"
 
 __all__ = [
     "ContextSubsampledWarning",
